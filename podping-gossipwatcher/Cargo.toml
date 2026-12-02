@@ -5,7 +5,7 @@ authors = ["Dave Jones"]
 edition = "2021"
 
 [dependencies]
-iroh = "1"
+iroh = "1.4"
 iroh-gossip = { version = "0.101", features = ["net"] }
 futures-lite = "2"
 ed25519-dalek = { version = "3", features = ["rand_core"] }

@@ -2342,6 +2342,35 @@ mod tests {
     use super::*;
     use sha2::Digest;
 
+    /// iroh 1.4.0 bounds the retry queue of a path that cannot open
+    /// (n0-computer/iroh#4551). Before 1.4.0 the queue grows exponentially
+    /// and the listener memory doubles each 333 milliseconds
+    /// (n0-computer/iroh#4390). The queue is a private field of an iroh
+    /// actor, so this test examines the resolved iroh version in the lock file.
+    #[test]
+    fn lock_file_resolves_iroh_with_the_bounded_retry_queue() {
+        let lock = include_str!("../../Cargo.lock");
+        let version = lock
+            .split("[[package]]")
+            .find(|entry| entry.contains("\nname = \"iroh\"\n"))
+            .and_then(|entry| {
+                entry
+                    .lines()
+                    .find_map(|line| line.strip_prefix("version = \""))
+                    .map(|rest| rest.trim_end_matches('"').to_owned())
+            })
+            .expect("Cargo.lock has no iroh package");
+        let parts: Vec<u64> = version
+            .split('.')
+            .map(|part| part.parse().expect("iroh version is not numeric"))
+            .collect();
+        assert!(
+            (parts[0], parts[1]) >= (1, 4),
+            "iroh {version} has the unbounded retry queue of n0-computer/iroh#4390. \
+             Keep iroh at 1.4.0 or newer in podping-gossipwatcher/Cargo.toml."
+        );
+    }
+
     #[test]
     fn archive_retention_defaults_to_30_days_and_0_keeps_everything() {
         assert_eq!(archive_retention_days(None), 30);
