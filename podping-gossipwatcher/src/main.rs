@@ -15,8 +15,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use futures_lite::StreamExt;
 use iroh::protocol::Router;
 use iroh::SecretKey;
-use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
-use iroh_gossip::net::Gossip;
+use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
@@ -949,7 +948,7 @@ async fn main() -> anyhow::Result<()> {
 
     let router = router_builder.spawn();
 
-    let topic_id = iroh_gossip::proto::TopicId::from(TOPIC_ID_BYTES);
+    let topic_id = TopicId::from(TOPIC_ID_BYTES);
     println!("  Topic ID: {}", hex::encode(TOPIC_ID_BYTES));
 
     let bootstrap_peers = gather_bootstrap_peers(&bootstrap_peer_ids_str, &peers_file, my_node_id);
@@ -1372,7 +1371,7 @@ async fn main() -> anyhow::Result<()> {
                     let join_result = tokio::time::timeout(
                         std::time::Duration::from_secs(RECONNECT_JOIN_TIMEOUT_SECS),
                         new_gossip.subscribe(
-                            iroh_gossip::proto::TopicId::from(TOPIC_ID_BYTES),
+                            TopicId::from(TOPIC_ID_BYTES),
                             bootstrap_peers,
                         ),
                     )
@@ -1865,6 +1864,9 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
         Event::Lagged => {
             eprintln!("\x1b[35m[WARN] lagged — missed some messages\x1b[0m");
         }
+        // iroh-gossip 0.103 marks `Event` as non-exhaustive. A later
+        // variant has no effect on the listener.
+        _ => {}
     }
 }
 
@@ -2030,7 +2032,7 @@ fn gather_bootstrap_peers(
 
 /// join_peers with the 10s cap the dtt wrapper used to provide internally.
 async fn join_peers_timeout(
-    sender: &iroh_gossip::api::GossipSender,
+    sender: &GossipSender,
     peers: Vec<iroh::EndpointId>,
 ) -> Result<(), String> {
     match tokio::time::timeout(
@@ -2246,15 +2248,15 @@ fn spawn_receive_task(
             match event {
                 Ok(ref ev) => {
                     match ev {
-                        iroh_gossip::api::Event::NeighborUp(id) => {
+                        Event::NeighborUp(id) => {
                             neighbor_count.fetch_add(1, Ordering::Relaxed);
                             neighbor_ids.write().unwrap().insert(id.to_string());
                         }
-                        iroh_gossip::api::Event::NeighborDown(id) => {
+                        Event::NeighborDown(id) => {
                             neighbor_count.fetch_sub(1, Ordering::Relaxed);
                             neighbor_ids.write().unwrap().remove(&id.to_string());
                         }
-                        iroh_gossip::api::Event::Received(msg) => {
+                        Event::Received(msg) => {
                             if let Ok(mut sources) = unique_sources.lock() {
                                 sources.insert(msg.delivered_from.to_string());
                             }
