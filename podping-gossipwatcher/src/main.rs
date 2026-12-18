@@ -1385,69 +1385,34 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     let receive_generation = Arc::new(AtomicU64::new(0));
 
     // --- Optional archive retention ---
+    // The first pass runs at once and then every ARCHIVE_RETENTION_SWEEP_SECS.
+    // It runs in the background, so a large backlog does not delay startup.
     if archive_retention_days > 0 {
         if let Some(ref db_arc) = db {
             let retention_secs = archive_retention_days.saturating_mul(86_400);
-            let run_cleanup = |db_arc: &Arc<Mutex<archive::Archive>>| {
-                let cutoff = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs()
-                    .saturating_sub(retention_secs);
-                match db_arc.lock() {
-                    Ok(archive) => match archive.cleanup_older_than(cutoff) {
-                        Ok(removed) => {
-                            println!(
-                                "[ARCHIVE] Retention cleanup removed {} message(s) older than {} day(s)",
-                                removed, archive_retention_days
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("\x1b[35m[WARN] Archive retention cleanup failed: {}\x1b[0m", e)
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("\x1b[35m[WARN] Archive lock poisoned during retention: {}\x1b[0m", e)
-                    }
-                }
-            };
-
-            run_cleanup(db_arc);
-
             let cleanup_db = db_arc.clone();
             let cleanup_shutdown = shutdown_flag.clone();
             tokio::spawn(async move {
                 loop {
+                    let cutoff = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        .saturating_sub(retention_secs);
+                    let removed =
+                        prune_archive_before(&cleanup_db, cutoff, &cleanup_shutdown).await;
+                    if removed > 0 {
+                        println!(
+                            "[ARCHIVE] Retention cleanup removed {} message(s) older than {} day(s)",
+                            removed, archive_retention_days
+                        );
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(
                         ARCHIVE_RETENTION_SWEEP_SECS,
                     ))
                     .await;
                     if cleanup_shutdown.load(Ordering::Relaxed) {
                         break;
-                    }
-                    let cutoff = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs()
-                        .saturating_sub(retention_secs);
-                    match cleanup_db.lock() {
-                        Ok(archive) => match archive.cleanup_older_than(cutoff) {
-                            Ok(removed) if removed > 0 => {
-                                println!(
-                                    "[ARCHIVE] Retention cleanup removed {} message(s)",
-                                    removed
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(e) => eprintln!(
-                                "\x1b[35m[WARN] Archive retention cleanup failed: {}\x1b[0m",
-                                e
-                            ),
-                        },
-                        Err(e) => eprintln!(
-                            "\x1b[35m[WARN] Archive lock poisoned during retention: {}\x1b[0m",
-                            e
-                        ),
                     }
                 }
             });
@@ -3424,6 +3389,43 @@ fn spawn_receive_task(
     });
 }
 
+/// Delete archived rows inserted before `cutoff` in batches of
+/// [`archive::RETENTION_BATCH_ROWS`]. The archive lock is held for one batch
+/// only, so inserts and catch-up reads continue between batches. Returns the
+/// number of messages deleted.
+async fn prune_archive_before(
+    db: &Arc<Mutex<archive::Archive>>,
+    cutoff: u64,
+    shutdown: &AtomicBool,
+) -> usize {
+    let mut removed = 0usize;
+    loop {
+        // The guard must drop before the await below: a std Mutex guard is
+        // not Send. The error becomes a String for the same reason.
+        let result = match db.lock() {
+            Ok(archive) => archive
+                .cleanup_older_than(cutoff, archive::RETENTION_BATCH_ROWS)
+                .map_err(|e| e.to_string()),
+            Err(e) => {
+                eprintln!("\x1b[35m[WARN] Archive lock poisoned during retention: {}\x1b[0m", e);
+                return removed;
+            }
+        };
+        match result {
+            Ok(pruned) if pruned == archive::Pruned::default() => return removed,
+            Ok(pruned) => removed += pruned.messages,
+            Err(e) => {
+                eprintln!("\x1b[35m[WARN] Archive retention cleanup failed: {}\x1b[0m", e);
+                return removed;
+            }
+        }
+        if shutdown.load(Ordering::Relaxed) {
+            return removed;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3432,6 +3434,24 @@ mod tests {
     /// iroh 1.4.0 limits the retry queue for a path that cannot open (n0-computer/iroh#4551).
     /// Before 1.4.0, the queue grows exponentially and listener memory doubles each 333 milliseconds (n0-computer/iroh#4390).
     /// The queue is private, so this test examines the resolved iroh version in Cargo.lock.
+    #[tokio::test]
+    async fn prune_archive_before_deletes_every_batch_and_keeps_new_rows() {
+        let archive = archive::Archive::open(":memory:").unwrap();
+        let old = archive::RETENTION_BATCH_ROWS * 2 + 3;
+        for i in 0..old {
+            archive
+                .store(format!("old-{i}").as_bytes(), "sender", "music", "feed_update", 10, 1)
+                .unwrap();
+        }
+        let db = Arc::new(Mutex::new(archive));
+        // Every row has a recent insertion time, so a cutoff in the past keeps
+        // them and a cutoff in the future deletes them.
+        let shutdown = AtomicBool::new(false);
+        assert_eq!(prune_archive_before(&db, 1, &shutdown).await, 0);
+        assert_eq!(prune_archive_before(&db, u64::MAX / 2, &shutdown).await, old);
+        assert!(db.lock().unwrap().messages_since(0, 10).unwrap().is_empty());
+    }
+
     #[test]
     fn lock_file_resolves_iroh_with_the_bounded_retry_queue() {
         let lock = include_str!("../../Cargo.lock");

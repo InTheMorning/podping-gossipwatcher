@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 use std::error::Error;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Maximum number of rows a single catch-up page may contain. This bounds the
 /// memory the archive-sync server materialises for one request. At the 64 KiB
@@ -12,6 +12,18 @@ pub const MAX_ARCHIVE_PAGE_SIZE: usize = 1_000;
 /// Live gossip messages are capped at 64 KiB. Archive rows larger than this are
 /// legacy junk (from the old 10 MB catch-up limit) and are never served.
 pub const MAX_ARCHIVE_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Rows that one retention batch deletes from each table. The caller releases
+/// the archive lock between batches, so inserts and catch-up reads continue
+/// while a large backlog is deleted.
+pub const RETENTION_BATCH_ROWS: usize = 5_000;
+
+/// The rows that one retention batch deleted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub messages: usize,
+    pub manifest: usize,
+}
 
 #[derive(Debug)]
 pub struct Archive {
@@ -32,6 +44,13 @@ impl Archive {
                 journal_mode
             );
         }
+        // NORMAL is the usual durability level for WAL: a commit does not sync
+        // the disk, a checkpoint does. A crash can lose the last commits, but it
+        // does not corrupt the database.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Without a busy timeout, an insert fails at once when another
+        // connection (for example a backup tool) holds the write lock.
+        conn.busy_timeout(Duration::from_secs(5))?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS messages (
@@ -55,9 +74,16 @@ impl Archive {
         Self::migrate(&conn)?;
 
         // Catch-up pages filter and order by the notification timestamp.
+        // Retention deletes messages by `created_at` and manifest rows by
+        // `timestamp`; without these indexes each retention pass reads the
+        // whole table.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_messages_notified_at
-                 ON messages (notified_at);",
+                 ON messages (notified_at);
+             CREATE INDEX IF NOT EXISTS idx_messages_created_at
+                 ON messages (created_at);
+             CREATE INDEX IF NOT EXISTS idx_manifest_timestamp
+                 ON manifest (timestamp);",
         )?;
 
         Ok(Archive { conn })
@@ -123,7 +149,10 @@ impl Archive {
         // timestamp so peers agree regardless of when each row was inserted.
         // INSERT OR IGNORE deduplicates by content hash
         let notified_at = timestamp.min(i64::MAX as u64) as i64;
-        let inserted = self.conn.execute(
+        // Both inserts are in one transaction. A crash between them cannot
+        // leave a message with no manifest row, and it halves the commits.
+        let tx = self.conn.unchecked_transaction()?;
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO messages (hash, payload, created_at, notified_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![hash_hex, payload, now as i64, notified_at],
@@ -140,7 +169,7 @@ impl Archive {
             format!("{}-{:02}", days_since_epoch, hour)
         };
 
-        self.conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO manifest (hour_key, hash, sender, medium, reason, timestamp, iri_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -153,6 +182,7 @@ impl Archive {
                 iri_count as i64,
             ],
         )?;
+        tx.commit()?;
 
         Ok(inserted > 0)
     }
@@ -217,20 +247,27 @@ impl Archive {
         Ok(result.map(|ts| ts as u64))
     }
 
-    /// Delete messages inserted before `cutoff` (unix seconds) and prune the
-    /// manifest by notification timestamp. Retention is based on local
-    /// insertion time so a publisher-controlled timestamp cannot trigger an
-    /// immediate delete. Returns the number of messages removed.
-    pub fn cleanup_older_than(&self, cutoff: u64) -> Result<usize, Box<dyn Error>> {
+    /// Delete at most `batch` messages inserted before `cutoff` (unix seconds)
+    /// and at most `batch` manifest rows with a notification timestamp before
+    /// `cutoff`. Retention is based on local insertion time so a
+    /// publisher-controlled timestamp cannot trigger an immediate delete.
+    /// The caller repeats the call until it returns `Pruned::default()`.
+    pub fn cleanup_older_than(&self, cutoff: u64, batch: usize) -> Result<Pruned, Box<dyn Error>> {
         let cutoff = cutoff.min(i64::MAX as u64) as i64;
-        let removed = self
-            .conn
-            .execute("DELETE FROM messages WHERE created_at < ?1", params![cutoff])?;
-        self.conn.execute(
-            "DELETE FROM manifest WHERE timestamp < ?1",
-            params![cutoff],
+        let batch = batch.min(i64::MAX as usize) as i64;
+        let messages = self.conn.execute(
+            "DELETE FROM messages WHERE rowid IN (
+                 SELECT rowid FROM messages WHERE created_at < ?1 LIMIT ?2
+             )",
+            params![cutoff, batch],
         )?;
-        Ok(removed)
+        let manifest = self.conn.execute(
+            "DELETE FROM manifest WHERE rowid IN (
+                 SELECT rowid FROM manifest WHERE timestamp < ?1 LIMIT ?2
+             )",
+            params![cutoff, batch],
+        )?;
+        Ok(Pruned { messages, manifest })
     }
 }
 
@@ -277,8 +314,91 @@ mod tests {
             .unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
 
+        // synchronous is per connection: 1 is NORMAL.
+        let synchronous: i64 = archive
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1);
+
+        let busy_timeout: i64 = archive
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5_000);
+
         drop(archive);
-        let _ = fs::remove_file(path);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{path}{suffix}"));
+        }
+    }
+
+    #[test]
+    fn open_indexes_the_retention_columns() {
+        let archive = Archive::open(":memory:").unwrap();
+        for (index, table) in [
+            ("idx_messages_created_at", "messages"),
+            ("idx_manifest_timestamp", "manifest"),
+        ] {
+            let count: i64 = archive
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'index' AND name = ?1 AND tbl_name = ?2",
+                    params![index, table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "{index} on {table}");
+        }
+    }
+
+    #[test]
+    fn store_writes_message_and_manifest_together() {
+        let archive = Archive::open(":memory:").unwrap();
+        // A trigger makes the manifest insert fail, so the message insert of
+        // the same store must roll back too.
+        archive
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_manifest BEFORE INSERT ON manifest
+                 BEGIN SELECT RAISE(ABORT, 'manifest rejected'); END;",
+            )
+            .unwrap();
+        assert!(archive
+            .store(b"payload", "sender", "music", "feed_update", 100, 1)
+            .is_err());
+        let messages: i64 = archive
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(messages, 0);
+    }
+
+    #[test]
+    fn cleanup_deletes_at_most_one_batch_per_call() {
+        let archive = Archive::open(":memory:").unwrap();
+        for ts in 1..=5 {
+            store_ts(&archive, ts, 1);
+        }
+        archive
+            .conn
+            .execute("UPDATE messages SET created_at = 1", [])
+            .unwrap();
+
+        assert_eq!(
+            archive.cleanup_older_than(10, 2).unwrap(),
+            Pruned { messages: 2, manifest: 2 }
+        );
+        assert_eq!(
+            archive.cleanup_older_than(10, 2).unwrap(),
+            Pruned { messages: 2, manifest: 2 }
+        );
+        assert_eq!(
+            archive.cleanup_older_than(10, 2).unwrap(),
+            Pruned { messages: 1, manifest: 1 }
+        );
+        assert_eq!(archive.cleanup_older_than(10, 2).unwrap(), Pruned::default());
     }
 
     #[test]
@@ -477,7 +597,15 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(archive.cleanup_older_than(500).unwrap(), 1);
+        assert_eq!(
+            archive.cleanup_older_than(500, RETENTION_BATCH_ROWS).unwrap(),
+            // The manifest is pruned by notification timestamp: 100 and 200.
+            Pruned { messages: 1, manifest: 2 }
+        );
+        assert_eq!(
+            archive.cleanup_older_than(500, RETENTION_BATCH_ROWS).unwrap(),
+            Pruned::default()
+        );
         let remaining = archive.messages_since(0, 10).unwrap();
         assert_eq!(remaining, vec![b"payload-200".to_vec()]);
     }

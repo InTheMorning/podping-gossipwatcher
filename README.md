@@ -205,7 +205,7 @@ for the full options list (`-h/--help`, `-v/-V/--version`).
 | `ISOLATION_CHECK_INTERVAL` | `--isolation-check-interval` | `300` | Seconds between isolation checks (`0` disables) |
 | `ISOLATION_MIN_UNIQUE_PEERS` | `--isolation-min-unique-peers` | `3` | Unique notification sources required per check; below this triggers a reconnect (`0` disables) |
 | `ARCHIVE_ENABLED` | `--archive-enabled` (alias `--archive`) | `false` | Archive notifications to SQLite |
-| `ARCHIVE_PATH` | `--archive-path` | `listener_archive.db` | SQLite archive location |
+| `ARCHIVE_PATH` | `--archive-path` | `listener_archive.db` | SQLite archive location (WAL mode: expect `-wal` and `-shm` files next to it, and make the directory writable) |
 | `ARCHIVE_RETENTION_DAYS` | `--archive-retention-days` | `0` | Delete archived notifications older than this many days at startup and every 6 hours (`0` disables) |
 | `CATCHUP_ENABLED` | `--catchup-enabled` (alias `--catchup`) | `false` | Fetch missed notifications from peer archives on join |
 | `SSE_ENABLED` | `--sse-enabled` (alias `--sse`) | `false` | Serve notifications as SSE |
@@ -241,7 +241,7 @@ If no archive-sync peer is reachable, startup retries up to five times with
 exponential backoff (5s, 10s, 20s, 40s, 80s). Archive-sync responses are
 paginated and size-capped, and concurrent sync serving is limited.
 `ARCHIVE_RETENTION_DAYS` (default `0`, disabled) deletes older archived rows at
-startup and every 6 hours. `ARCHIVE_PATH` open failures log a warning and
+startup and every 6 hours, in batches of 5,000 rows, in the background. `ARCHIVE_PATH` open failures log a warning and
 continue without an archive rather than aborting startup.
 
 `SIGTERM` (Docker/Kubernetes/systemd) and Ctrl-C both trigger graceful
