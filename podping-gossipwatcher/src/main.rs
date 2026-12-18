@@ -16,8 +16,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use futures_lite::StreamExt;
 use iroh::protocol::Router;
 use iroh::SecretKey;
-use iroh_gossip::api::{Event, GossipReceiver, GossipSender};
-use iroh_gossip::net::Gossip;
+use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, Semaphore};
 
@@ -316,6 +315,16 @@ impl PeerSuggest {
     }
 }
 
+/// The OS name in a peer announce. A Linux build on glibc runs on a GNU userland,
+/// so it reports "GNU+linux". Each other build reports `std::env::consts::OS`.
+fn announce_os() -> &'static str {
+    if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        "GNU+linux"
+    } else {
+        std::env::consts::OS
+    }
+}
+
 impl PeerAnnounce {
     fn new(node_id: &str, version: &str, friendly_name: Option<String>, metrics: AnnounceMetrics) -> Self {
         let timestamp = SystemTime::now()
@@ -341,7 +350,7 @@ impl PeerAnnounce {
             msgs_sent: metrics.msgs_sent,
             last_msg_age_secs: metrics.last_msg_age_secs,
             reconnect_count: metrics.reconnect_count,
-            os: Some(std::env::consts::OS.to_string()),
+            os: Some(announce_os().to_string()),
             arch: Some(std::env::consts::ARCH.to_string()),
             build_type: Some(if cfg!(debug_assertions) { "debug" } else { "release" }.to_string()),
             iroh_version: option_env!("IROH_VERSION").map(str::to_string),
@@ -1336,7 +1345,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
 
     let router = router_builder.spawn();
 
-    let topic_id = iroh_gossip::proto::TopicId::from(TOPIC_ID_BYTES);
+    let topic_id = TopicId::from(TOPIC_ID_BYTES);
     println!("  Topic ID: {}", hex::encode(TOPIC_ID_BYTES));
 
     let bootstrap_peers = gather_bootstrap_peers(&bootstrap_peer_ids_str, &peers_file, my_node_id);
@@ -1844,7 +1853,7 @@ async fn async_main(args: CliArgs) -> anyhow::Result<()> {
                     let join_result = tokio::time::timeout(
                         std::time::Duration::from_secs(RECONNECT_JOIN_TIMEOUT_SECS),
                         new_gossip.subscribe(
-                            iroh_gossip::proto::TopicId::from(TOPIC_ID_BYTES),
+                            TopicId::from(TOPIC_ID_BYTES),
                             bootstrap_peers,
                         ),
                     )
@@ -2425,6 +2434,8 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
         Event::Lagged => {
             eprintln!("\x1b[35m[WARN] lagged — missed some messages\x1b[0m");
         }
+        // Future Event variants have no effect on the listener.
+        _ => {}
     }
 }
 
@@ -2903,7 +2914,7 @@ fn gather_bootstrap_peers(
 
 /// join_peers with the 10s cap the dtt wrapper used to provide internally.
 async fn join_peers_timeout(
-    sender: &iroh_gossip::api::GossipSender,
+    sender: &GossipSender,
     peers: Vec<iroh::EndpointId>,
 ) -> Result<(), String> {
     match tokio::time::timeout(
@@ -3322,15 +3333,15 @@ fn spawn_receive_task(
             match event {
                 Ok(ref ev) => {
                     match ev {
-                        iroh_gossip::api::Event::NeighborUp(id) => {
+                        Event::NeighborUp(id) => {
                             neighbor_count.fetch_add(1, Ordering::Relaxed);
                             neighbor_ids.write().unwrap().insert(id.to_string());
                         }
-                        iroh_gossip::api::Event::NeighborDown(id) => {
+                        Event::NeighborDown(id) => {
                             neighbor_count.fetch_sub(1, Ordering::Relaxed);
                             neighbor_ids.write().unwrap().remove(&id.to_string());
                         }
-                        iroh_gossip::api::Event::Received(msg) => {
+                        Event::Received(msg) => {
                             // Try PeerSuggest before passing to handle_event
                             if let Ok(suggest) = serde_json::from_slice::<PeerSuggest>(&msg.content) {
                                 if suggest.msg_type == "peer_suggest" {
@@ -3371,6 +3382,7 @@ fn spawn_receive_task(
                                 }
                             }
                         }
+                        // Other Event variants need no peer bookkeeping.
                         _ => {}
                     }
                 }
@@ -3417,12 +3429,50 @@ mod tests {
     use super::*;
     use sha2::Digest;
 
+    /// iroh 1.4.0 limits the retry queue for a path that cannot open (n0-computer/iroh#4551).
+    /// Before 1.4.0, the queue grows exponentially and listener memory doubles each 333 milliseconds (n0-computer/iroh#4390).
+    /// The queue is private, so this test examines the resolved iroh version in Cargo.lock.
+    #[test]
+    fn lock_file_resolves_iroh_with_the_bounded_retry_queue() {
+        let lock = include_str!("../../Cargo.lock");
+        let version = lock
+            .split("[[package]]")
+            .find(|entry| entry.contains("\nname = \"iroh\"\n"))
+            .and_then(|entry| {
+                entry
+                    .lines()
+                    .find_map(|line| line.strip_prefix("version = \""))
+                    .map(|rest| rest.trim_end_matches('"').to_owned())
+            })
+            .expect("Cargo.lock has no iroh package");
+        let parts: Vec<u64> = version
+            .split('.')
+            .map(|part| part.parse().expect("iroh version is not numeric"))
+            .collect();
+        assert!(
+            (parts[0], parts[1]) >= (1, 4),
+            "iroh {version} has the unbounded retry queue of n0-computer/iroh#4390. \
+             Keep iroh at 1.4.0 or newer in podping-gossipwatcher/Cargo.toml."
+        );
+    }
+
     #[test]
     fn topic_id_matches_sha512_derivation() {
         let mut hasher = sha2::Sha512::new();
         hasher.update(TOPIC_STRING.as_bytes());
         let hash: [u8; 32] = hasher.finalize()[..32].try_into().unwrap();
         assert_eq!(TOPIC_ID_BYTES, hash);
+    }
+
+    #[test]
+    fn announce_publishes_gnu_linux_on_a_glibc_build() {
+        let a = PeerAnnounce::new("node", "0.0.0", None, AnnounceMetrics::default());
+        let expected = if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            "GNU+linux"
+        } else {
+            std::env::consts::OS
+        };
+        assert_eq!(a.os.as_deref(), Some(expected));
     }
 
     #[test]
@@ -3830,11 +3880,13 @@ mod tests {
     }
 
     fn received_event(payload: Vec<u8>, delivered_from: iroh::EndpointId) -> Event {
-        Event::Received(iroh_gossip::api::Message {
-            content: bytes::Bytes::from(payload),
-            scope: iroh_gossip::proto::DeliveryScope::Neighbors,
-            delivered_from,
-        })
+        let message = serde_json::from_value(serde_json::json!({
+            "content": bytes::Bytes::from(payload),
+            "scope": iroh_gossip::DeliveryScope::Neighbors,
+            "delivered_from": delivered_from,
+        }))
+        .unwrap();
+        Event::Received(message)
     }
 
     struct HealthSnapshot {

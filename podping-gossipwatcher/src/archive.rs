@@ -23,6 +23,16 @@ impl Archive {
     pub fn open(path: &str) -> Result<Self, Box<dyn Error>> {
         let conn = Connection::open(path)?;
 
+        // WAL permits concurrent reads and writes through different connections.
+        let journal_mode: String =
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            eprintln!(
+                "\x1b[35m[WARN] Archive journal_mode is \"{}\". WAL is unavailable.\x1b[0m",
+                journal_mode
+            );
+        }
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS messages (
                  hash       TEXT PRIMARY KEY,
@@ -255,6 +265,20 @@ mod tests {
                 iri_count,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn open_enables_wal() {
+        let path = temp_db_path("wal");
+        let archive = Archive::open(&path).unwrap();
+        let mode: String = archive
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+
+        drop(archive);
+        let _ = fs::remove_file(path);
     }
 
     #[test]
