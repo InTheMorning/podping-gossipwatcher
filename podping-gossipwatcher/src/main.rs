@@ -8,16 +8,17 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::io::Write;
 use std::os::unix::io::FromRawFd;
+use clap::Parser;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use futures_lite::StreamExt;
 use iroh::protocol::Router;
 use iroh::SecretKey;
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 const TOPIC_STRING: &str = "gossipping/v1/all";
 // First 32 bytes of SHA-512(TOPIC_STRING) — the same derivation dtt's
@@ -44,30 +45,131 @@ const DEFAULT_BOOTSTRAP_PEER_IDS: &str = concat!(
 const DEFAULT_TRUSTED_PUBLISHERS_FILE: &str = "trusted_publishers.txt";
 const DEFAULT_TRUSTED_MONITORS_FILE: &str = "trusted_monitors.txt";
 const DEFAULT_ARCHIVE_PATH: &str = "listener_archive.db";
-// The archive keeps this many days of notifications. A peer catches up from
-// its own newest notification, or 24 hours back, and gets at most
-// MAX_SYNC_MESSAGES, so 30 days leaves a wide margin. 0 keeps everything.
-const DEFAULT_ARCHIVE_RETENTION_DAYS: u64 = 30;
-// Rows deleted per archive lock; the lock is released between batches.
-const ARCHIVE_PRUNE_BATCH: usize = 5_000;
-const ARCHIVE_PRUNE_INTERVAL_SECS: u64 = 3_600;
+const DEFAULT_PEER_ANNOUNCE_INTERVAL: u64 = 300;
 const DEFAULT_PEER_ENDORSE_INTERVAL: u64 = 45;
 const REBOOTSTRAP_TIMEOUT: u64 = 180;
 const REJOIN_INTERVAL_SECS: u64 = 1800; // Re-join peers every 30 minutes to prevent topology drift
-const ISOLATION_CHECK_INTERVAL_SECS: u64 = 300; // Check for topology isolation every 5 minutes
-const ISOLATION_MIN_UNIQUE_PEERS: usize = 3;    // Minimum unique source peers to consider healthy
+const DEFAULT_ISOLATION_CHECK_INTERVAL_SECS: u64 = 300; // Check for topology isolation every 5 minutes
+const DEFAULT_ISOLATION_MIN_UNIQUE_PEERS: usize = 3;    // Minimum unique source peers to consider healthy
 const ENDPOINT_RESET_AFTER_RECONNECTS: u32 = 3; // Create fresh endpoint after N consecutive reconnects
 const RECONNECT_AFTER_FAILURES: u64 = 5;
-const RECONNECT_SHUTDOWN_TIMEOUT_SECS: u64 = 10; // Cap on old gossip actor shutdown during reconnect
+const RECONNECT_SHUTDOWN_TIMEOUT_SECS: u64 = 30; // Cap on old gossip actor shutdown during reconnect
 const RECONNECT_JOIN_TIMEOUT_SECS: u64 = 60;     // Cap on gossip re-join during reconnect; a hung join must not wedge the reconnect task
+const ENDPOINT_CLOSE_TIMEOUT_SECS: u64 = 10;     // Cap on old endpoint close during fresh-endpoint reset
 const PERIODIC_RESET_INTERVAL_SECS: u64 = 12 * 3600; // Recycle iroh endpoint every 12h to bound memory growth
 const BROADCAST_TIMEOUT_SECS: u64 = 10;
 const JOIN_PEERS_TIMEOUT_SECS: u64 = 10;
 const ARCHIVE_SYNC_ALPN: &[u8] = b"/podping-archive-sync/1";
-// Most notifications served in a single catch-up response.
-const MAX_SYNC_MESSAGES: usize = 50_000;
 const DEFAULT_SSE_BIND_ADDR: &str = "0.0.0.0:8089";
 const DEFAULT_SSE_BUFFER_SIZE: usize = 1000;
+
+// Archive-sync resource bounds. Live gossip messages are capped at 64 KiB;
+// catch-up must never accept more than that, and each request returns at most
+// one bounded page so a large archive cannot be materialised in one go.
+const MAX_GOSSIP_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_ARCHIVE_SYNC: usize = 4;
+const ARCHIVE_SYNC_PAGE_SIZE: usize = archive::MAX_ARCHIVE_PAGE_SIZE;
+const ARCHIVE_SYNC_IO_TIMEOUT_SECS: u64 = 15;
+const ARCHIVE_SYNC_STREAM_TIMEOUT_SECS: u64 = 120;
+const ARCHIVE_SYNC_IDLE_TIMEOUT_SECS: u64 = 30;
+const ARCHIVE_SYNC_OFFSET_PROBE_MILLIS: u64 = 250;
+const CATCHUP_MAX_PAGES: u32 = 1_000;
+const CATCHUP_RETRY_ATTEMPTS: u32 = 5;
+const CATCHUP_RETRY_BASE_SECS: u64 = 5;
+const CATCHUP_RETRY_MAX_SECS: u64 = 300;
+// Re-fetch a small tail of history on every restart. Catch-up is ordered by
+// publisher-supplied notification timestamps, so a peer whose clock is behind
+// ours (or a late-arriving row) could otherwise fall below the local cursor and
+// never be fetched. Duplicate rows are ignored by content hash.
+const CATCHUP_CURSOR_OVERLAP_SECS: u64 = 3600;
+const ARCHIVE_RETENTION_SWEEP_SECS: u64 = 6 * 3600;
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = env!("CARGO_PKG_NAME"),
+    about = "iroh p2p gossip watcher for podping",
+    version,
+    disable_version_flag = true
+)]
+struct CliArgs {
+    /// Print version information and exit (clap's built-in Version action).
+    #[arg(short = 'v', short_alias = 'V', long = "version", action = clap::ArgAction::Version, help = "Print version information and exit")]
+    _version: Option<bool>,
+
+    #[arg(long, env = "BOOTSTRAP_PEER_IDS", default_value = DEFAULT_BOOTSTRAP_PEER_IDS)]
+    bootstrap_peer_ids: String,
+
+    #[arg(long, env = "IROH_NODE_KEY_FILE", default_value = DEFAULT_NODE_KEY_FILE)]
+    iroh_node_key_file: String,
+
+    #[arg(long, env = "KNOWN_PEERS_FILE", default_value = DEFAULT_KNOWN_PEERS_FILE)]
+    known_peers_file: String,
+
+    #[arg(long, env = "TRUSTED_PUBLISHERS_FILE", default_value = DEFAULT_TRUSTED_PUBLISHERS_FILE)]
+    trusted_publishers_file: String,
+
+    #[arg(long, env = "TRUSTED_MONITORS_FILE", default_value = DEFAULT_TRUSTED_MONITORS_FILE)]
+    trusted_monitors_file: String,
+
+    #[arg(long, env = "ALLOW_UNTRUSTED", value_parser = parse_boolish, num_args = 0..=1, default_missing_value = "true",
+        help = "Accept any notification with a valid ed25519 signature, even if its sender is not in the trusted-publishers file. Never accepts unsigned notifications.")]
+    allow_untrusted: Option<bool>,
+
+    #[arg(long, env = "PEER_ANNOUNCE_INTERVAL", default_value_t = DEFAULT_PEER_ANNOUNCE_INTERVAL)]
+    peer_announce_interval: u64,
+
+    #[arg(long, env = "PEER_ENDORSE_INTERVAL", default_value_t = DEFAULT_PEER_ENDORSE_INTERVAL)]
+    peer_endorse_interval: u64,
+
+    #[arg(long, env = "ISOLATION_CHECK_INTERVAL", default_value_t = DEFAULT_ISOLATION_CHECK_INTERVAL_SECS)]
+    isolation_check_interval: u64,
+
+    #[arg(long, env = "ISOLATION_MIN_UNIQUE_PEERS", default_value_t = DEFAULT_ISOLATION_MIN_UNIQUE_PEERS)]
+    isolation_min_unique_peers: usize,
+
+    #[arg(long = "archive-enabled", visible_alias = "archive", env = "ARCHIVE_ENABLED", value_parser = parse_boolish, num_args = 0..=1, default_missing_value = "true")]
+    archive_enabled: Option<bool>,
+
+    #[arg(long, env = "ARCHIVE_PATH", default_value = DEFAULT_ARCHIVE_PATH)]
+    archive_path: String,
+
+    #[arg(long, env = "ARCHIVE_RETENTION_DAYS", default_value_t = 0)]
+    archive_retention_days: u64,
+
+    #[arg(long = "catchup-enabled", visible_alias = "catchup", env = "CATCHUP_ENABLED", value_parser = parse_boolish, num_args = 0..=1, default_missing_value = "true")]
+    catchup_enabled: Option<bool>,
+
+    #[arg(long = "sse-enabled", visible_alias = "sse", env = "SSE_ENABLED", value_parser = parse_boolish, num_args = 0..=1, default_missing_value = "true")]
+    sse_enabled: Option<bool>,
+
+    #[arg(long, env = "SSE_BIND_ADDR", default_value = DEFAULT_SSE_BIND_ADDR, value_parser = sse::parse_bind_addr)]
+    sse_bind_addr: std::net::SocketAddr,
+
+    #[arg(long, env = "SSE_BUFFER_SIZE", default_value_t = DEFAULT_SSE_BUFFER_SIZE, value_parser = parse_sse_buffer_size)]
+    sse_buffer_size: usize,
+
+    #[arg(long, env = "NODE_FRIENDLY_NAME")]
+    node_friendly_name: Option<String>,
+
+    #[arg(long, env = "TRACE_FD3", value_parser = parse_boolish, num_args = 0..=1, default_missing_value = "true")]
+    trace_fd3: Option<bool>,
+}
+
+fn parse_sse_buffer_size(s: &str) -> Result<usize, String> {
+    let size = s
+        .trim()
+        .parse::<usize>()
+        .map_err(|e| format!("invalid SSE_BUFFER_SIZE '{s}': {e}"))?;
+    sse::validate_buffer_size(size)
+}
+
+fn parse_boolish(s: &str) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("invalid boolean value '{s}' (expected: true/false/1/0/yes/no)")),
+    }
+}
 
 //Structs ------------------------------------------------------------------------------------------
 
@@ -466,6 +568,56 @@ impl GossipNotification {
 #[derive(Debug, Clone)]
 struct ArchiveSyncHandler {
     db: Arc<Mutex<archive::Archive>>,
+    // Bounds how many peers can hold an archive-sync connection at once.
+    sync_permits: Arc<Semaphore>,
+}
+
+/// Read exactly `buf.len()` bytes with a hard per-operation timeout. Without
+/// this a peer can hold a handler slot open indefinitely by trickling bytes.
+async fn read_exact_timed(
+    recv: &mut iroh::endpoint::RecvStream,
+    buf: &mut [u8],
+    what: &str,
+) -> Result<(), std::io::Error> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(ARCHIVE_SYNC_IO_TIMEOUT_SECS),
+        recv.read_exact(buf),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("{what}: {e}"),
+        )),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{what}: timed out after {ARCHIVE_SYNC_IO_TIMEOUT_SECS}s"),
+        )),
+    }
+}
+
+async fn write_all_timed(
+    send: &mut iroh::endpoint::SendStream,
+    buf: &[u8],
+    what: &str,
+) -> Result<(), std::io::Error> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(ARCHIVE_SYNC_IO_TIMEOUT_SECS),
+        send.write_all(buf),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            format!("{what}: {e}"),
+        )),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{what}: timed out after {ARCHIVE_SYNC_IO_TIMEOUT_SECS}s"),
+        )),
+    }
 }
 
 impl iroh::protocol::ProtocolHandler for ArchiveSyncHandler {
@@ -473,53 +625,145 @@ impl iroh::protocol::ProtocolHandler for ArchiveSyncHandler {
         &self,
         connection: iroh::endpoint::Connection,
     ) -> Result<(), iroh::protocol::AcceptError> {
-        let (mut send, mut recv) = connection.accept_bi().await?;
-
-        // Read 8-byte big-endian u64 since_timestamp
-        let mut ts_buf = [0u8; 8];
-        recv.read_exact(&mut ts_buf).await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("read timestamp: {e}")))?;
-        let since = u64::from_be_bytes(ts_buf);
-
-        println!(
-            "\x1b[36m[SYNC] Peer requested catch-up since {} ({}s ago)\x1b[0m",
-            since,
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_sub(since)
-        );
-
-        // Fetch one more than we will send so we can tell the peer's request was
-        // truncated. The limit lives in the query itself: `since` comes off the
-        // wire, so an unbounded SELECT would let any peer make us buffer the
-        // entire archive in memory.
-        let mut payloads = {
-            let db = match self.db.lock() {
-                Ok(db) => db,
-                Err(e) => {
-                    eprintln!("\x1b[35m[SYNC] Archive lock poisoned: {}\x1b[0m", e);
-                    return Ok(());
-                }
-            };
-            db.messages_since(since, MAX_SYNC_MESSAGES + 1).unwrap_or_default()
+        // Reject before doing any work when the handler budget is exhausted.
+        let permit = match self.sync_permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                eprintln!(
+                    "\x1b[35m[SYNC] Rejecting archive-sync connection: {} concurrent handler(s) active\x1b[0m",
+                    MAX_CONCURRENT_ARCHIVE_SYNC
+                );
+                connection.close(2u32.into(), b"busy");
+                return Ok(());
+            }
         };
 
-        if payloads.len() > MAX_SYNC_MESSAGES {
-            payloads.truncate(MAX_SYNC_MESSAGES);
-            println!(
-                "\x1b[33m[SYNC] Capping response at {} messages — peer will still be behind\x1b[0m",
-                MAX_SYNC_MESSAGES
-            );
+        let result = self.serve_connection(&connection).await;
+        // Explicitly close the connection so its QUIC receive buffer is freed
+        // now rather than orphaned until the idle timeout fires. Dropping the
+        // handle alone (the previous behavior) abandons the connection.
+        connection.close(0u32.into(), b"sync complete");
+        drop(permit);
+        result
+    }
+}
+
+impl ArchiveSyncHandler {
+    /// Serve page requests on one connection until the peer goes away or the
+    /// connection sits idle. Each page is bounded; the client sends a follow-up
+    /// request (new bidi stream) to continue past a full page.
+    async fn serve_connection(
+        &self,
+        connection: &iroh::endpoint::Connection,
+    ) -> Result<(), iroh::protocol::AcceptError> {
+        loop {
+            let stream = tokio::time::timeout(
+                std::time::Duration::from_secs(ARCHIVE_SYNC_IDLE_TIMEOUT_SECS),
+                connection.accept_bi(),
+            )
+            .await;
+
+            let (mut send, mut recv) = match stream {
+                Ok(Ok(streams)) => streams,
+                // Peer closed the connection, or the idle budget expired.
+                Ok(Err(_)) | Err(_) => break,
+            };
+
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(ARCHIVE_SYNC_STREAM_TIMEOUT_SECS),
+                self.sync_stream(&mut send, &mut recv),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!("\x1b[35m[SYNC] Request failed: {}\x1b[0m", e);
+                    break;
+                }
+                Err(_) => {
+                    eprintln!(
+                        "\x1b[35m[SYNC] Request timed out after {}s\x1b[0m",
+                        ARCHIVE_SYNC_STREAM_TIMEOUT_SECS
+                    );
+                    break;
+                }
+            }
         }
 
+        Ok(())
+    }
+
+    async fn sync_stream(
+        &self,
+        send: &mut iroh::endpoint::SendStream,
+        recv: &mut iroh::endpoint::RecvStream,
+    ) -> Result<(), std::io::Error> {
+        // Read 8-byte big-endian u64 since_timestamp
+        let mut ts_buf = [0u8; 8];
+        read_exact_timed(recv, &mut ts_buf, "read timestamp").await?;
+        let since = u64::from_be_bytes(ts_buf);
+
+        // Optional 8-byte big-endian offset, appended by paginating clients.
+        // Older clients send only the timestamp and finish the stream, which
+        // makes this probe fail immediately and leaves offset at zero. Ignoring
+        // the extra bytes also keeps old servers compatible with new clients.
+        let mut offset = 0usize;
+        let mut offset_buf = [0u8; 8];
+        if let Ok(Ok(())) = tokio::time::timeout(
+            std::time::Duration::from_millis(ARCHIVE_SYNC_OFFSET_PROBE_MILLIS),
+            recv.read_exact(&mut offset_buf),
+        )
+        .await
+        {
+            offset = u64::from_be_bytes(offset_buf) as usize;
+        }
+
+        println!(
+            "\x1b[36m[SYNC] Peer requested catch-up since {} ({}s ago), offset {}\x1b[0m",
+            since,
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_sub(since),
+            offset
+        );
+
+        let payloads = {
+            let db = self.db.lock().map_err(|e| {
+                std::io::Error::other(format!("archive lock poisoned: {e}"))
+            })?;
+            let page_result = if offset == 0 {
+                db.messages_since(since, ARCHIVE_SYNC_PAGE_SIZE)
+            } else {
+                db.messages_page(since, offset, ARCHIVE_SYNC_PAGE_SIZE)
+            };
+            page_result.map_err(|e| {
+                std::io::Error::other(format!("archive query failed: {e}"))
+            })?
+        };
+
+        let mut sent = 0usize;
         for payload in &payloads {
+            // Defensive: messages_page already filters oversized legacy rows.
+            if !archive_sync_payload_len_ok(payload.len()) {
+                continue;
+            }
             let len = (payload.len() as u32).to_be_bytes();
-            send.write_all(&len).await
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("write len: {e}")))?;
-            send.write_all(payload).await
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("write payload: {e}")))?;
+            write_all_timed(send, &len, "write length").await?;
+            write_all_timed(send, payload, "write payload").await?;
+            sent += 1;
         }
 
-        send.finish()?;
-        println!("\x1b[36m[SYNC] Sent {} archived notifications\x1b[0m", payloads.len());
+        // A zero-length frame marks a clean end of page. Old clients already
+        // treat `len == 0` as end-of-stream, so this stays wire-compatible.
+        write_all_timed(send, &0u32.to_be_bytes(), "write page terminator").await?;
+        // `finish` is synchronous in iroh's SendStream API; it only marks the
+        // stream complete locally.
+        send.finish().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, format!("finish: {e}"))
+        })?;
+
+        println!(
+            "\x1b[36m[SYNC] Sent {} archived notifications (page size {})\x1b[0m",
+            sent, ARCHIVE_SYNC_PAGE_SIZE
+        );
 
         Ok(())
     }
@@ -533,10 +777,12 @@ async fn run_catchup(
     bootstrap_str: &str,
     neighbor_rx: &mut tokio::sync::mpsc::Receiver<iroh::EndpointId>,
     trusted_publishers: &Arc<RwLock<HashSet<String>>>,
+    allow_untrusted: bool,
     last_notification_time: &Arc<AtomicU64>,
     db: &Option<Arc<Mutex<archive::Archive>>>,
-    sse_tx: &Option<tokio::sync::broadcast::Sender<String>>,
-) {
+    sse_bus: &Option<Arc<sse::SseBus>>,
+    wait_for_neighbor: bool,
+) -> bool {
     println!("\x1b[36m[CATCHUP] Starting catch-up from {}s ago\x1b[0m",
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_sub(since));
 
@@ -571,8 +817,9 @@ async fn run_catchup(
         }
     }
 
-    // Fallback: wait for first NeighborUp
-    if conn.is_none() {
+    // Fallback: wait for first NeighborUp. Only the first attempt waits; a
+    // retry should fail fast and let the backoff schedule the next attempt.
+    if conn.is_none() && wait_for_neighbor {
         println!("\x1b[33m[CATCHUP] No known peers responded, waiting for NeighborUp...\x1b[0m");
         match tokio::time::timeout(
             std::time::Duration::from_secs(120),
@@ -600,51 +847,169 @@ async fn run_catchup(
     let conn = match conn {
         Some(c) => c,
         None => {
-            println!("\x1b[35m[CATCHUP] Catch-up failed — continuing with live-only mode\x1b[0m");
-            return;
+            println!("\x1b[35m[CATCHUP] No archive-sync peer available for this attempt.\x1b[0m");
+            return false;
         }
     };
 
-    // Open bidi stream and send since_timestamp
-    let (mut send, mut recv) = match conn.open_bi().await {
-        Ok(streams) => streams,
-        Err(e) => {
-            eprintln!("\x1b[35m[CATCHUP] Failed to open stream: {}\x1b[0m", e);
-            return;
-        }
-    };
+    // Ask for one bounded page at a time. The request stays compatible with
+    // the original wire format: the first 8 bytes are the `since` timestamp;
+    // paginating clients append an 8-byte row offset that old servers ignore.
+    // Each response is a sequence of length-prefixed payloads, terminated by a
+    // zero-length frame on new servers (old clients already stop on `len == 0`).
+    //
+    // The archive cursor is not advanced explicitly: it is MAX(notified_at) of
+    // the rows we successfully stored. Because pages are ordered by
+    // (notified_at, hash), a partial/interrupted catch-up always resumes at or
+    // before the first unfetched row on the next start.
+    let mut offset = 0usize;
+    let mut total_received = 0u64;
+    let mut accepted = 0u64;
+    let mut pages = 0u32;
+    let mut completed = false;
+    let mut stop_reason = String::new();
+    let mut prev_page_sig: Option<blake3::Hash> = None;
 
-    if let Err(e) = send.write_all(&since.to_be_bytes()).await {
-        eprintln!("\x1b[35m[CATCHUP] Failed to send timestamp: {}\x1b[0m", e);
-        return;
-    }
-    let _ = send.finish();
-
-    // Read length-prefixed payloads
-    let mut count = 0u64;
     loop {
-        let mut len_buf = [0u8; 4];
-        match recv.read_exact(&mut len_buf).await {
-            Ok(()) => {}
-            Err(_) => break,
-        }
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len == 0 || len > 10_000_000 {
+        if pages >= CATCHUP_MAX_PAGES {
+            stop_reason = format!("stopped after {CATCHUP_MAX_PAGES} pages");
             break;
         }
+        pages += 1;
 
-        let mut payload = vec![0u8; len];
-        if recv.read_exact(&mut payload).await.is_err() {
-            break;
+        let (mut send, mut recv) = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            conn.open_bi(),
+        )
+        .await
+        {
+            Ok(Ok(streams)) => streams,
+            Ok(Err(e)) => {
+                stop_reason = format!("open stream failed: {e}");
+                break;
+            }
+            Err(_) => {
+                stop_reason = "open stream timed out".to_string();
+                break;
+            }
+        };
+
+        let mut request = [0u8; 16];
+        request[..8].copy_from_slice(&since.to_be_bytes());
+        request[8..].copy_from_slice(&(offset as u64).to_be_bytes());
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(ARCHIVE_SYNC_IO_TIMEOUT_SECS),
+            send.write_all(&request),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                stop_reason = format!("write request failed: {e}");
+                break;
+            }
+            Err(_) => {
+                stop_reason = "write request timed out".to_string();
+                break;
+            }
         }
+        let _ = send.finish();
 
-        if let Ok(notif) = serde_json::from_slice::<GossipNotification>(&payload) {
-            let tp = trusted_publishers.read().unwrap();
-            if tp.is_empty() || tp.contains(&notif.sender) {
-                let sender_display = notif.sender[..8.min(notif.sender.len())].to_string();
+        let page_started = Instant::now();
+        let mut page_count = 0usize;
+        let mut page_hasher = blake3::Hasher::new();
+        let mut saw_terminator = false;
+        let mut clean_stream_end = false;
+        let mut page_error: Option<String> = None;
+
+        loop {
+            if page_started.elapsed()
+                > std::time::Duration::from_secs(ARCHIVE_SYNC_STREAM_TIMEOUT_SECS)
+            {
+                page_error = Some(format!(
+                    "page timed out after {}s",
+                    ARCHIVE_SYNC_STREAM_TIMEOUT_SECS
+                ));
+                break;
+            }
+
+            let mut len_buf = [0u8; 4];
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(ARCHIVE_SYNC_IO_TIMEOUT_SECS),
+                recv.read_exact(&mut len_buf),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                // A clean stream finish is how pre-pagination servers (which
+                // send no zero-length terminator) end a response.
+                Ok(Err(iroh::endpoint::ReadExactError::FinishedEarly(_))) => {
+                    clean_stream_end = true;
+                    break;
+                }
+                Ok(Err(e)) => {
+                    page_error = Some(format!("read length failed: {e}"));
+                    break;
+                }
+                Err(_) => {
+                    page_error = Some(format!(
+                        "read length timed out after {}s",
+                        ARCHIVE_SYNC_IO_TIMEOUT_SECS
+                    ));
+                    break;
+                }
+            }
+
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 {
+                saw_terminator = true;
+                break;
+            }
+            // Reject before allocating: the live gossip transport caps
+            // messages at 64 KiB, so anything larger is not a valid podping.
+            if !archive_sync_payload_len_ok(len) {
+                page_error = Some(format!(
+                    "peer sent an invalid {len}-byte payload (max {MAX_GOSSIP_MESSAGE_BYTES})"
+                ));
+                break;
+            }
+
+            let mut payload = vec![0u8; len];
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(ARCHIVE_SYNC_IO_TIMEOUT_SECS),
+                recv.read_exact(&mut payload),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    page_error = Some(format!("read payload failed: {e}"));
+                    break;
+                }
+                Err(_) => {
+                    page_error = Some(format!(
+                        "read payload timed out after {}s",
+                        ARCHIVE_SYNC_IO_TIMEOUT_SECS
+                    ));
+                    break;
+                }
+            }
+
+            // Count every frame, including ones we filter out: the server's
+            // page offset advances by rows sent, not rows accepted.
+            page_count += 1;
+            total_received += 1;
+            page_hasher.update(&payload);
+
+            let authorized = {
+                let tp = trusted_publishers.read().unwrap();
+                parse_authorized_notification(&payload, &tp, allow_untrusted)
+            };
+            if let Some(notif) = authorized {
+                let sender_display = sender_prefix(&notif.sender);
                 let json = print_notification(&notif, &sender_display);
-                if let Some(ref tx) = sse_tx {
-                    let _ = tx.send(json);
+                if let Some(ref bus) = sse_bus {
+                    bus.publish(json);
                 }
                 if let Some(ref db_arc) = db {
                     let db_lock = db_arc.lock().unwrap();
@@ -661,84 +1026,87 @@ async fn run_catchup(
                         Err(e) => eprintln!("\x1b[35m[WARN] Archive error: {}\x1b[0m", e),
                     }
                 }
-                count += 1;
+                accepted += 1;
             }
+        }
+
+        if let Some(err) = page_error {
+            stop_reason = err;
+            break;
+        }
+
+        if page_count < ARCHIVE_SYNC_PAGE_SIZE {
+            // Short page (including an explicit empty page) is the end of the
+            // available history for this `since` value.
+            completed = true;
+            break;
+        }
+
+        let page_sig = page_hasher.finalize();
+        if prev_page_sig == Some(page_sig) {
+            stop_reason =
+                "peer returned an identical page; it likely ignores the pagination offset (old version)"
+                    .to_string();
+            break;
+        }
+        prev_page_sig = Some(page_sig);
+
+        // Do not advance the offset unless the whole page was consumed. On a
+        // mid-page failure the next start re-queries from the last stored
+        // notification timestamp instead of skipping the remainder.
+        if saw_terminator || clean_stream_end {
+            offset = offset.saturating_add(page_count);
+        } else {
+            stop_reason = "page ended unexpectedly".to_string();
+            break;
         }
     }
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    last_notification_time.store(now, Ordering::Relaxed);
-    println!("\x1b[32m[CATCHUP] Catch-up complete: received {} notifications\x1b[0m", count);
+    if accepted > 0 {
+        last_notification_time.store(now, Ordering::Relaxed);
+    }
+    if completed {
+        println!(
+            "\x1b[32m[CATCHUP] Catch-up complete: received {} notifications ({} accepted, {} page(s))\x1b[0m",
+            total_received, accepted, pages
+        );
+    } else {
+        eprintln!(
+            "\x1b[33m[CATCHUP] Catch-up incomplete after {} page(s): received {} notifications ({} accepted); {}. \
+             Archive cursor stays at the last stored notification and will resume on the next start.\x1b[0m",
+            pages, total_received, accepted, stop_reason
+        );
+    }
+    conn.close(
+        if completed { 0u32 } else { 1u32 }.into(),
+        if completed {
+            b"catchup complete".as_slice()
+        } else {
+            b"catchup incomplete".as_slice()
+        },
+    );
+    true
 }
 
 //Main ---------------------------------------------------------------------------------------------
-/// Parse ARCHIVE_RETENTION_DAYS: unset or not a number gives the default,
-/// and 0 turns pruning off.
-fn archive_retention_days(value: Option<&str>) -> u64 {
-    match value.map(str::trim) {
-        None | Some("") => DEFAULT_ARCHIVE_RETENTION_DAYS,
-        Some(v) => v.parse().unwrap_or_else(|_| {
-            eprintln!(
-                "\x1b[35m[WARN] ARCHIVE_RETENTION_DAYS={:?} is not a number; using {}\x1b[0m",
-                v, DEFAULT_ARCHIVE_RETENTION_DAYS
-            );
-            DEFAULT_ARCHIVE_RETENTION_DAYS
-        }),
-    }
+fn main() -> anyhow::Result<()> {
+    let args = CliArgs::parse();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async_main(args))
 }
 
-/// Once an hour, delete archived notifications older than `retention_days`.
-/// The lock is held for one batch at a time, so inserts and peer catch-up
-/// reads continue during a large first prune.
-fn spawn_archive_pruner(db: Arc<Mutex<archive::Archive>>, retention_days: u64) {
-    tokio::spawn(async move {
-        loop {
-            let cutoff = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-                .saturating_sub(retention_days.saturating_mul(86_400));
-            let mut total = 0usize;
-            loop {
-                // The error becomes a String here: Box<dyn Error> is not Send,
-                // and the result lives across the await below.
-                let result = db
-                    .lock()
-                    .unwrap()
-                    .prune_before(cutoff, ARCHIVE_PRUNE_BATCH)
-                    .map_err(|e| e.to_string());
-                match result {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        total += n;
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                    Err(e) => {
-                        eprintln!("\x1b[35m[WARN] Archive prune failed: {}\x1b[0m", e);
-                        break;
-                    }
-                }
-            }
-            if total > 0 {
-                println!(
-                    "\x1b[36m[ARCHIVE] Pruned {} rows older than {} days\x1b[0m",
-                    total, retention_days
-                );
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(ARCHIVE_PRUNE_INTERVAL_SECS)).await;
-        }
-    });
-}
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn async_main(args: CliArgs) -> anyhow::Result<()> {
     // Write tracing output to fd 3 only if TRACE_FD3=1 and fd 3 is a pipe or
     // regular file, otherwise stderr. Uses a non-blocking writer so log spam
     // (e.g., iroh path exhaustion retries) can't starve the tokio runtime.
     // Usage: TRACE_FD3=1 RUST_LOG=debug ./gossip-listener 3>trace.log
     let trace_writer: Box<dyn std::io::Write + Send + Sync> = unsafe {
         let mut stat: libc::stat = std::mem::zeroed();
-        let fd3_ok = env::var("TRACE_FD3").as_deref() == Ok("1")
+        let fd3_ok = args.trace_fd3.unwrap_or(false)
             && libc::fstat(3, &mut stat) == 0
             && {
                 let ft = stat.st_mode & libc::S_IFMT;
@@ -755,6 +1123,13 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(non_blocking)
         .init();
+
+    // Register SIGTERM early so a container stop during startup is not lost.
+    // The handler is only awaited at the end of startup, which is fine: tokio
+    // buffers the notification until then.
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     // WORKAROUND: iroh-quinn 0.16.1 panic resilience
     // iroh-quinn has a bug where a connection panic triggers a double-panic abort
@@ -791,32 +1166,33 @@ async fn main() -> anyhow::Result<()> {
 
     println!("{} v{}\n", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
 
-    // Configure from the environment
-    let bootstrap_peer_ids_str = env::var("BOOTSTRAP_PEER_IDS")
-        .unwrap_or_else(|_| DEFAULT_BOOTSTRAP_PEER_IDS.to_string());
-    let node_key_file =
-        env::var("IROH_NODE_KEY_FILE").unwrap_or_else(|_| DEFAULT_NODE_KEY_FILE.to_string());
-    let peers_file =
-        env::var("KNOWN_PEERS_FILE").unwrap_or_else(|_| DEFAULT_KNOWN_PEERS_FILE.to_string());
-    let trusted_publishers_file =
-        env::var("TRUSTED_PUBLISHERS_FILE").unwrap_or_else(|_| DEFAULT_TRUSTED_PUBLISHERS_FILE.to_string());
-    let peer_endorse_interval: u64 = env::var("PEER_ENDORSE_INTERVAL")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_PEER_ENDORSE_INTERVAL);
-    let archive_enabled = env::var("ARCHIVE_ENABLED")
-        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-    let archive_path =
-        env::var("ARCHIVE_PATH").unwrap_or_else(|_| DEFAULT_ARCHIVE_PATH.to_string());
-    let archive_retention_days = archive_retention_days(env::var("ARCHIVE_RETENTION_DAYS").ok().as_deref());
+    // Configure from CLI and environment (CLI overrides environment)
+    let bootstrap_peer_ids_str = args.bootstrap_peer_ids;
+    let node_key_file = args.iroh_node_key_file;
+    let peers_file = args.known_peers_file;
+    let trusted_publishers_file = args.trusted_publishers_file;
+    let peer_endorse_interval: u64 = args.peer_endorse_interval;
+    let archive_enabled = args.archive_enabled.unwrap_or(false);
+    let archive_path = args.archive_path;
+    let archive_retention_days = args.archive_retention_days;
 
-    let trusted_publishers = Arc::new(RwLock::new(load_trusted_publishers(&trusted_publishers_file)));
+    let allow_untrusted = args.allow_untrusted.unwrap_or(false);
+    let trusted_publishers = Arc::new(RwLock::new(resolve_trusted_publishers(
+        &trusted_publishers_file,
+        allow_untrusted,
+    )?));
 
-    let trusted_monitors_file = env::var("TRUSTED_MONITORS_FILE")
-        .unwrap_or_else(|_| DEFAULT_TRUSTED_MONITORS_FILE.to_string());
+    let trusted_monitors_file = args.trusted_monitors_file;
     let trusted_monitors: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(
-        load_trusted_keys(&trusted_monitors_file)
+        // Monitors only gate optional topology suggestions, so an unusable file
+        // disables them (fail closed) instead of preventing startup.
+        match load_trusted_keys(&trusted_monitors_file) {
+            Ok(keys) => keys,
+            Err(e) => {
+                eprintln!("\x1b[33m[WARN] {e}; trusted monitors disabled\x1b[0m");
+                HashSet::new()
+            }
+        }
     ));
 
     // Optionally open SQLite archive
@@ -835,36 +1211,24 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    if let Some(ref db_arc) = db {
-        if archive_retention_days > 0 {
-            println!("  Archive retention: {} days", archive_retention_days);
-            spawn_archive_pruner(Arc::clone(db_arc), archive_retention_days);
-        } else {
-            println!("  Archive retention: keep everything");
-        }
-    }
+    let catchup_enabled = args.catchup_enabled.unwrap_or(false);
 
-    let catchup_enabled = env::var("CATCHUP_ENABLED")
-        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
+    let sse_enabled = args.sse_enabled.unwrap_or(false);
+    // Parsed and range-checked by clap (`SSE_BIND_ADDR` / `SSE_BUFFER_SIZE`),
+    // so a bad value is a startup error rather than a silent fallback.
+    let sse_bind_addr = args.sse_bind_addr;
+    let sse_buffer_size: usize = args.sse_buffer_size;
+    let isolation_check_interval: u64 = args.isolation_check_interval;
+    let isolation_min_unique_peers: usize = args.isolation_min_unique_peers;
+    // Used by the reconnect task to decide when a series of reconnects has
+    // stabilized. Zero disables the detector, not this stability window.
+    let reconnect_stability_interval = if isolation_check_interval == 0 {
+        DEFAULT_ISOLATION_CHECK_INTERVAL_SECS
+    } else {
+        isolation_check_interval
+    };
 
-    let sse_enabled = env::var("SSE_ENABLED")
-        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-    let sse_bind_addr: std::net::SocketAddr = env::var("SSE_BIND_ADDR")
-        .unwrap_or_else(|_| DEFAULT_SSE_BIND_ADDR.to_string())
-        .parse()
-        .unwrap_or_else(|e| {
-            eprintln!("\x1b[35m[WARN] Invalid SSE_BIND_ADDR, using default: {}\x1b[0m", e);
-            DEFAULT_SSE_BIND_ADDR.parse().unwrap()
-        });
-    let sse_buffer_size: usize = env::var("SSE_BUFFER_SIZE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_SSE_BUFFER_SIZE);
-
-    let friendly_name: Option<String> = env::var("NODE_FRIENDLY_NAME")
-        .ok()
+    let friendly_name: Option<String> = args.node_friendly_name
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(|s| {
@@ -878,25 +1242,52 @@ async fn main() -> anyhow::Result<()> {
 
     println!("  Topic: \"{}\"", TOPIC_STRING);
     println!("  Archive:      {}", if archive_enabled { &archive_path } else { "disabled" });
+    println!(
+        "  Archive retention: {}",
+        if archive_retention_days == 0 {
+            "disabled".to_string()
+        } else {
+            format!("{} day(s)", archive_retention_days)
+        }
+    );
     println!("  Catch-up:     {}", if catchup_enabled { "enabled" } else { "disabled" });
-    println!("  SSE:          {}", if sse_enabled { format!("{}", sse_bind_addr) } else { "disabled".to_string() });
+    if sse_enabled {
+        println!("  SSE:          {} (replay buffer: {})", sse_bind_addr, sse_buffer_size);
+    } else {
+        println!("  SSE:          disabled");
+    }
+    if isolation_check_interval == 0 || isolation_min_unique_peers == 0 {
+        println!("  Isolation:    disabled");
+    } else {
+        println!(
+            "  Isolation:    reconnect if <{} unique peers per {}s",
+            isolation_min_unique_peers, isolation_check_interval
+        );
+    }
     if let Some(ref name) = friendly_name {
         println!("  Friendly name: {}", name);
     }
     println!("  Trusted publishers file: {}", trusted_publishers_file);
     {
         let tp = trusted_publishers.read().unwrap();
-        if tp.is_empty() {
-            println!("  Trusted publisher filter: disabled (accepting all)");
+        if allow_untrusted {
+            println!("  Trust policy: allow-untrusted (any valid ed25519 signature is accepted)");
+        } else if tp.is_empty() {
+            println!("  Trust policy: deny-all (trusted publishers file contains no keys)");
+            eprintln!(
+                "\x1b[33m[WARN] No trusted publishers configured; all notifications will be rejected. Populate {} or pass --allow-untrusted to accept any valid signature.\x1b[0m",
+                trusted_publishers_file
+            );
         } else {
-            println!("  Trusted publisher filter: {} senders", tp.len());
+            println!("  Trust policy: trusted publishers only ({} senders)", tp.len());
         }
     }
     println!("  Trusted monitors: {}", trusted_monitors.read().unwrap().len());
 
-    // Start SSE server if enabled
-    let sse_tx: Option<tokio::sync::broadcast::Sender<String>> = if sse_enabled {
-        Some(sse::start_sse_server(sse_bind_addr, sse_buffer_size))
+    // Start SSE server if enabled. Binding is awaited before the rest of the
+    // app starts, so an unavailable port aborts startup.
+    let sse_bus: Option<Arc<sse::SseBus>> = if sse_enabled {
+        Some(sse::start_sse_server(sse_bind_addr, sse_buffer_size).await?)
     } else {
         None
     };
@@ -939,9 +1330,15 @@ async fn main() -> anyhow::Result<()> {
         .spawn(endpoint.clone());
     let mut router_builder = Router::builder(endpoint.clone())
         .accept(iroh_gossip::ALPN, gossip.clone());
+    // Shared across router replacements after a reconnect so the limit holds
+    // for the lifetime of the process.
+    let archive_sync_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_ARCHIVE_SYNC));
 
     if let Some(ref db_arc) = db {
-        let handler = ArchiveSyncHandler { db: db_arc.clone() };
+        let handler = ArchiveSyncHandler {
+            db: db_arc.clone(),
+            sync_permits: archive_sync_permits.clone(),
+        };
         router_builder = router_builder.accept(ARCHIVE_SYNC_ALPN, handler);
         println!("  Archive sync: serving on ALPN {}", std::str::from_utf8(ARCHIVE_SYNC_ALPN).unwrap());
     }
@@ -973,7 +1370,8 @@ async fn main() -> anyhow::Result<()> {
     let neighbor_count = Arc::new(AtomicU32::new(0));
     let neighbor_ids: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
     let unique_sources: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let last_seq_per_sender: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let last_seq_per_sender: Arc<Mutex<HashMap<String, SenderSequence>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let start_instant = std::time::Instant::now();
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let reconnect_requested = Arc::new(AtomicBool::new(false));
@@ -985,6 +1383,76 @@ async fn main() -> anyhow::Result<()> {
     let shared_endpoint: Arc<tokio::sync::RwLock<iroh::Endpoint>> =
         Arc::new(tokio::sync::RwLock::new(endpoint.clone()));
     let receive_generation = Arc::new(AtomicU64::new(0));
+
+    // --- Optional archive retention ---
+    if archive_retention_days > 0 {
+        if let Some(ref db_arc) = db {
+            let retention_secs = archive_retention_days.saturating_mul(86_400);
+            let run_cleanup = |db_arc: &Arc<Mutex<archive::Archive>>| {
+                let cutoff = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    .saturating_sub(retention_secs);
+                match db_arc.lock() {
+                    Ok(archive) => match archive.cleanup_older_than(cutoff) {
+                        Ok(removed) => {
+                            println!(
+                                "[ARCHIVE] Retention cleanup removed {} message(s) older than {} day(s)",
+                                removed, archive_retention_days
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("\x1b[35m[WARN] Archive retention cleanup failed: {}\x1b[0m", e)
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("\x1b[35m[WARN] Archive lock poisoned during retention: {}\x1b[0m", e)
+                    }
+                }
+            };
+
+            run_cleanup(db_arc);
+
+            let cleanup_db = db_arc.clone();
+            let cleanup_shutdown = shutdown_flag.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(
+                        ARCHIVE_RETENTION_SWEEP_SECS,
+                    ))
+                    .await;
+                    if cleanup_shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let cutoff = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        .saturating_sub(retention_secs);
+                    match cleanup_db.lock() {
+                        Ok(archive) => match archive.cleanup_older_than(cutoff) {
+                            Ok(removed) if removed > 0 => {
+                                println!(
+                                    "[ARCHIVE] Retention cleanup removed {} message(s)",
+                                    removed
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => eprintln!(
+                                "\x1b[35m[WARN] Archive retention cleanup failed: {}\x1b[0m",
+                                e
+                            ),
+                        },
+                        Err(e) => eprintln!(
+                            "\x1b[35m[WARN] Archive lock poisoned during retention: {}\x1b[0m",
+                            e
+                        ),
+                    }
+                }
+            });
+        }
+    }
 
     // --- Adaptive memory watchdog (iroh #4390 leak mitigation) ---
     if memwatch::enabled() {
@@ -1013,10 +1481,7 @@ async fn main() -> anyhow::Result<()> {
     let last_notification_time = Arc::new(AtomicU64::new(now_secs));
 
     //Periodically announce ourselves to the topic for the bootstrapping benefit of others
-    let peer_announce_interval: u64 = env::var("PEER_ANNOUNCE_INTERVAL")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(300);
+    let peer_announce_interval: u64 = args.peer_announce_interval;
     println!("  Announce interval: {}s", peer_announce_interval);
     println!("  Endorse interval: {}s", peer_endorse_interval);
 
@@ -1252,10 +1717,12 @@ async fn main() -> anyhow::Result<()> {
         let reconnect_my_node_id = my_node_id;
         let reconnect_trusted = trusted_publishers.clone();
         let reconnect_trusted_file = trusted_publishers_file.clone();
+        let reconnect_allow_untrusted = allow_untrusted;
         let reconnect_last_notif = last_notification_time.clone();
         let reconnect_peer_names = peer_names.clone();
         let reconnect_db = db.clone();
-        let reconnect_sse_tx = sse_tx.clone();
+        let reconnect_sse_bus = sse_bus.clone();
+        let reconnect_archive_permits = archive_sync_permits.clone();
         let reconnect_notif_count = notifications_received.clone();
         let reconnect_receive_generation = receive_generation.clone();
         tokio::spawn(async move {
@@ -1279,7 +1746,7 @@ async fn main() -> anyhow::Result<()> {
                 if !(failures >= RECONNECT_AFTER_FAILURES || requested || forced) {
                     // No reconnect needed this cycle — gossip is stable
                     if consecutive_reconnects > 0
-                        && last_reconnect.elapsed() > std::time::Duration::from_secs(ISOLATION_CHECK_INTERVAL_SECS)
+                        && last_reconnect.elapsed() > std::time::Duration::from_secs(reconnect_stability_interval)
                     {
                         consecutive_reconnects = 0;
                     }
@@ -1314,15 +1781,18 @@ async fn main() -> anyhow::Result<()> {
                             .await
                         {
                             Ok(new_ep) => {
-                                // Close the old endpoint (non-blocking, best effort)
+                                // Close the old endpoint and AWAIT it so its QUIC connections
+                                // and receive buffers are actually freed. A detached close leaks
+                                // the endpoint if it outlives a short timeout. Closing it before
+                                // the gossip shutdown below also makes the actor's Disconnect
+                                // sends fail fast instead of hanging.
                                 let old_ep = _current_endpoint.clone();
-                                tokio::spawn(async move {
-                                    tokio::time::timeout(
-                                        std::time::Duration::from_secs(5),
-                                        old_ep.close(),
-                                    ).await.ok();
-                                });
                                 _current_endpoint = new_ep;
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(ENDPOINT_CLOSE_TIMEOUT_SECS),
+                                    old_ep.close(),
+                                )
+                                .await;
                                 reconnect_ep_resets.fetch_add(1, Ordering::Relaxed);
                                 *reconnect_shared_endpoint.write().await = _current_endpoint.clone();
                                 eprintln!("\x1b[32m[RECONNECT] Fresh endpoint created successfully.\x1b[0m");
@@ -1335,16 +1805,25 @@ async fn main() -> anyhow::Result<()> {
                         eprintln!("\x1b[1;31m[RECONNECT] {} consecutive broadcast failures — reconnecting gossip topic (attempt {})...\x1b[0m", failures, consecutive_reconnects);
                     }
 
-                    // Shut down the old Gossip actor so all its internal dtt actors stop.
-                    // Time-capped: a hung actor must not block the reconnect (the actor is
-                    // abandoned either way once the new Gossip replaces it).
+                    // Shut down the old Gossip actor so it stops its connection loops and
+                    // frees peer/topic state. Await it so the drain actually completes; the
+                    // timeout is a safety net, not a silent discard — on timeout we log and
+                    // fall through (the handle is replaced below and the endpoint is closed,
+                    // so the actor still terminates once all handles are gone).
                     {
                         let old_gossip = reconnect_gossip_handle.read().await;
-                        let _ = tokio::time::timeout(
+                        if tokio::time::timeout(
                             std::time::Duration::from_secs(RECONNECT_SHUTDOWN_TIMEOUT_SECS),
                             old_gossip.shutdown(),
                         )
-                        .await;
+                        .await
+                        .is_err()
+                        {
+                            eprintln!(
+                                "\x1b[33m[RECONNECT] Gossip shutdown timed out after {}s; dropping handle to force cleanup\x1b[0m",
+                                RECONNECT_SHUTDOWN_TIMEOUT_SECS
+                            );
+                        }
                     }
 
                     // Spawn a fresh Gossip actor on the current endpoint
@@ -1355,7 +1834,10 @@ async fn main() -> anyhow::Result<()> {
                     let mut new_router_builder = Router::builder(_current_endpoint.clone())
                         .accept(iroh_gossip::ALPN, new_gossip.clone());
                     if let Some(ref db_arc) = reconnect_db {
-                        let handler = ArchiveSyncHandler { db: db_arc.clone() };
+                        let handler = ArchiveSyncHandler {
+                            db: db_arc.clone(),
+                            sync_permits: reconnect_archive_permits.clone(),
+                        };
                         new_router_builder = new_router_builder.accept(ARCHIVE_SYNC_ALPN, handler);
                     }
                     // Replace the router: dropping the old one stops its accept loop,
@@ -1397,11 +1879,12 @@ async fn main() -> anyhow::Result<()> {
                                     reconnect_my_node_id,
                                     reconnect_trusted.clone(),
                                     reconnect_trusted_file.clone(),
+                                    reconnect_allow_untrusted,
                                     reconnect_last_notif.clone(),
                                     reconnect_db.clone(),
                                     Arc::new(Mutex::new(None)),
                                     reconnect_peer_names.clone(),
-                                    reconnect_sse_tx.clone(),
+                                    reconnect_sse_bus.clone(),
                                     reconnect_notif_count.clone(),
                                     reconnect_failures.clone(),
                                     reconnect_requested.clone(),
@@ -1443,7 +1926,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // --- Isolation detection: trigger reconnect if too few unique source peers ---
-    {
+    if isolation_check_interval == 0 || isolation_min_unique_peers == 0 {
+        println!("  Isolation detector disabled (interval/min peers is 0)");
+    } else {
         let iso_unique_sources = unique_sources.clone();
         let iso_notifs = notifications_received.clone();
         let iso_failures = broadcast_failures.clone();
@@ -1452,9 +1937,9 @@ async fn main() -> anyhow::Result<()> {
         let iso_shutdown = shutdown_flag.clone();
         tokio::spawn(async move {
             // Skip the first check to allow the swarm to stabilize after startup
-            tokio::time::sleep(std::time::Duration::from_secs(ISOLATION_CHECK_INTERVAL_SECS)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(isolation_check_interval)).await;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(ISOLATION_CHECK_INTERVAL_SECS)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(isolation_check_interval)).await;
                 if iso_shutdown.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1471,11 +1956,11 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
 
-                if peer_count < ISOLATION_MIN_UNIQUE_PEERS {
+                if peer_count < isolation_min_unique_peers {
                     eprintln!(
                         "\x1b[1;31m[ISOLATION] Only {} unique source peers in last {}s (min: {}). \
                          Gossip topology may be isolated — triggering full reconnect.\x1b[0m",
-                        peer_count, ISOLATION_CHECK_INTERVAL_SECS, ISOLATION_MIN_UNIQUE_PEERS
+                        peer_count, isolation_check_interval, isolation_min_unique_peers
                     );
                     iso_failures.store(RECONNECT_AFTER_FAILURES, Ordering::Relaxed);
                     iso_requested.store(true, Ordering::Relaxed);
@@ -1483,7 +1968,7 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     println!(
                         "\x1b[90m[ISOLATION] Topology OK: {} unique source peers in last {}s\x1b[0m",
-                        peer_count, ISOLATION_CHECK_INTERVAL_SECS
+                        peer_count, isolation_check_interval
                     );
                 }
             }
@@ -1552,38 +2037,70 @@ async fn main() -> anyhow::Result<()> {
         let catchup_peers_file = peers_file.clone();
         let catchup_bootstrap_str = bootstrap_peer_ids_str.clone();
         let catchup_trusted = trusted_publishers.clone();
+        let catchup_allow_untrusted = allow_untrusted;
         let catchup_last = last_notification_time.clone();
         let catchup_db = db.clone();
-        let catchup_sse_tx = sse_tx.clone();
+        let catchup_sse_bus = sse_bus.clone();
 
-        let since = if let Some(ref db_arc) = db {
-            let db_lock = db_arc.lock().unwrap();
-            db_lock.latest_timestamp()
+        let latest = if let Some(ref db_arc) = db {
+            db_arc
+                .lock()
                 .ok()
-                .flatten()
-                .unwrap_or_else(|| {
-                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 86400
-                })
+                .and_then(|db_lock| db_lock.latest_timestamp().ok().flatten())
         } else {
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 86400
+            None
         };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let since = catchup_since_from_latest(latest, now);
+        println!(
+            "[CATCHUP] Local archive cursor: {} (requesting since {}, with {}s overlap)",
+            latest.map_or("none".to_string(), |ts| ts.to_string()),
+            since,
+            CATCHUP_CURSOR_OVERLAP_SECS
+        );
 
         let (neighbor_tx, mut neighbor_rx) = tokio::sync::mpsc::channel::<iroh::EndpointId>(1);
         let tx_arc = Arc::new(Mutex::new(Some(neighbor_tx)));
 
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            run_catchup(
-                &catchup_endpoint,
-                since,
-                &catchup_peers_file,
-                &catchup_bootstrap_str,
-                &mut neighbor_rx,
-                &catchup_trusted,
-                &catchup_last,
-                &catchup_db,
-                &catchup_sse_tx,
-            ).await;
+            let mut delay = CATCHUP_RETRY_BASE_SECS;
+            for attempt in 1..=CATCHUP_RETRY_ATTEMPTS {
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                let connected = run_catchup(
+                    &catchup_endpoint,
+                    since,
+                    &catchup_peers_file,
+                    &catchup_bootstrap_str,
+                    &mut neighbor_rx,
+                    &catchup_trusted,
+                    catchup_allow_untrusted,
+                    &catchup_last,
+                    &catchup_db,
+                    &catchup_sse_bus,
+                    attempt == 1,
+                ).await;
+                if connected {
+                    break;
+                }
+                if attempt == CATCHUP_RETRY_ATTEMPTS {
+                    eprintln!(
+                        "\x1b[33m[CATCHUP] No archive-sync peer after {} attempts; continuing with live-only mode.\x1b[0m",
+                        CATCHUP_RETRY_ATTEMPTS
+                    );
+                    break;
+                }
+                let next_delay = delay.saturating_mul(2).min(CATCHUP_RETRY_MAX_SECS);
+                eprintln!(
+                    "\x1b[33m[CATCHUP] Attempt {}/{} made no connection; retrying in {}s.\x1b[0m",
+                    attempt,
+                    CATCHUP_RETRY_ATTEMPTS,
+                    next_delay
+                );
+                delay = next_delay;
+            }
         });
 
         tx_arc
@@ -1598,11 +2115,12 @@ async fn main() -> anyhow::Result<()> {
         my_node_id,
         trusted_publishers.clone(),
         trusted_publishers_file.clone(),
+        allow_untrusted,
         last_notification_time.clone(),
         db.clone(),
         neighbor_tx_for_event.clone(),
         peer_names.clone(),
-        sse_tx.clone(),
+        sse_bus.clone(),
         notifications_received.clone(),
         broadcast_failures.clone(),
         reconnect_requested.clone(),
@@ -1618,9 +2136,34 @@ async fn main() -> anyhow::Result<()> {
         shared_sender.clone(),
     );
 
-    tokio::signal::ctrl_c().await?;
-    println!("\n[info] shutting down...");
+    // SIGTERM is what Docker, Kubernetes, and systemd send by default; the
+    // old code only awaited Ctrl-C, so the graceful path never ran in
+    // container deployments.
+    let shutdown_signal = async {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    result?;
+                    Ok::<&str, anyhow::Error>("SIGINT")
+                }
+                _ = sigterm.recv() => Ok("SIGTERM"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await?;
+            Ok::<&str, anyhow::Error>("Ctrl-C")
+        }
+    };
+
+    let shutdown_reason = shutdown_signal.await?;
+    println!("\n[info] received {}, shutting down...", shutdown_reason);
     shutdown_flag.store(true, Ordering::Relaxed);
+
+    // The reconnect task may have replaced the startup endpoint with a fresh
+    // one. Close the handle it published, not the original endpoint.
+    let closing_endpoint = shared_endpoint.read().await.clone();
 
     // Hard shutdown timeout — if endpoint.close() hangs (e.g., relay keeps
     // receiving packets from peers), force exit after 5 seconds.
@@ -1628,7 +2171,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::pin!(shutdown_deadline);
 
     tokio::select! {
-        _ = endpoint.close() => {
+        _ = closing_endpoint.close() => {
             println!("[info] Clean shutdown complete.");
         }
         _ = &mut shutdown_deadline => {
@@ -1642,7 +2185,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 //Incoming Iroh gossip event handler
-fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, trusted_publishers: &Arc<RwLock<HashSet<String>>>, trusted_publishers_file: &str, last_notification_time: &Arc<AtomicU64>, db: &Option<Arc<Mutex<archive::Archive>>>, neighbor_tx: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>, peer_names: &Arc<RwLock<HashMap<String, PeerNameEntry>>>, sse_tx: &Option<tokio::sync::broadcast::Sender<String>>, notifications_received: &Arc<AtomicU64>, last_seq_per_sender: &Arc<Mutex<HashMap<String, u64>>>) {
+fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, trusted_publishers: &Arc<RwLock<HashSet<String>>>, trusted_publishers_file: &str, last_notification_time: &Arc<AtomicU64>, db: &Option<Arc<Mutex<archive::Archive>>>, neighbor_tx: &Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>, peer_names: &Arc<RwLock<HashMap<String, PeerNameEntry>>>, sse_bus: &Option<Arc<sse::SseBus>>, notifications_received: &Arc<AtomicU64>, last_seq_per_sender: &Arc<Mutex<HashMap<String, SenderSequence>>>, unique_sources: &Arc<Mutex<HashSet<String>>>, allow_untrusted: bool) {
     match event {
         Event::Received(msg) => {
             let raw = &msg.content[..];
@@ -1665,26 +2208,25 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                             if let Some(wd) = announce.watchdog_restarts { s.push_str(&format!(" wd={}", wd)); }
                             if let Some(ep) = announce.endpoint_resets { s.push_str(&format!(" ep={}", ep)); }
                             if let (Some(d), Some(r)) = (announce.neighbors_direct, announce.neighbors_relayed) { s.push_str(&format!(" d/r={}/{}", d, r)); }
-                            if let Some(ref iv) = announce.iroh_version { s.push_str(&format!(" iroh={}", iv)); }
-                            if let Some(ref os) = announce.os { s.push_str(&format!(" {}", os)); }
-                            if let Some(ref arch) = announce.arch { s.push_str(&format!("/{}", arch)); }
-                            if let Some(ref bt) = announce.build_type { s.push_str(&format!("/{}", bt)); }
+                            if let Some(ref iv) = announce.iroh_version { s.push_str(&format!(" iroh={}", sanitize_remote_display(iv))); }
+                            if let Some(ref os) = announce.os { s.push_str(&format!(" {}", sanitize_remote_display(os))); }
+                            if let Some(ref arch) = announce.arch { s.push_str(&format!("/{}", sanitize_remote_display(arch))); }
+                            if let Some(ref bt) = announce.build_type { s.push_str(&format!("/{}", sanitize_remote_display(bt))); }
                             s.push(']');
                             s
                         }
                         _ => String::new(),
                     };
+                    let display_node_id = sanitize_remote_display(&announce.node_id);
+                    let display_version = sanitize_remote_display(&announce.version);
                     if let Some(ref name) = announce.friendly_name {
                         let display_name = sanitize_friendly_name(name);
-                        println!("\x1b[33m[ANNOUNCE] PeerAnnounce from \"{}\" ({}) v{}{}\x1b[0m", display_name, announce.node_id, announce.version, metrics_str);
+                        println!("\x1b[33m[ANNOUNCE] PeerAnnounce from \"{}\" ({}) v{}{}\x1b[0m", display_name, display_node_id, display_version, metrics_str);
                     } else {
-                        println!("\x1b[33m[ANNOUNCE] PeerAnnounce from {} v{}{}\x1b[0m", announce.node_id, announce.version, metrics_str);
+                        println!("\x1b[33m[ANNOUNCE] PeerAnnounce from {} v{}{}\x1b[0m", display_node_id, display_version, metrics_str);
                     }
                     if version_is_newer(&announce.version, env!("CARGO_PKG_VERSION")) {
-                        println!("\x1b[1;41;37m *** A newer version (v{}) is available! You are running v{}. Please upgrade. *** \x1b[0m", announce.version, env!("CARGO_PKG_VERSION"));
-                    }
-                    if let Ok(node_id) = announce.node_id.parse() {
-                        save_peer_if_new(peers_file, &node_id, my_node_id);
+                        println!("\x1b[1;41;37m *** A newer version (v{}) is available! You are running v{}. Please upgrade. *** \x1b[0m", display_version, env!("CARGO_PKG_VERSION"));
                     }
                     {
                         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
@@ -1694,13 +2236,16 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                         if let Some(ref name) = announce.friendly_name {
                             let sanitized = sanitize_friendly_name(name);
                             if !sanitized.is_empty() {
-                                changed = upsert_peer_name(&mut names, &announce.node_id, &sanitized, now);
+                                if let Some(node_id) = validated_announce_node_id(&announce.node_id, &msg.delivered_from) {
+                                    changed = upsert_peer_name(&mut names, &node_id.to_string(), &sanitized, now);
+                                }
                             }
                         }
+                        let evicted = enforce_peer_name_cap(&mut names, MAX_PEER_NAMES);
                         if pruned > 0 {
                             println!("\x1b[36m[PEERS] Aged out {} peer(s) not heard from in {}s\x1b[0m", pruned, PEER_NAME_TTL_SECS);
                         }
-                        if changed || pruned > 0 {
+                        if changed || pruned > 0 || evicted > 0 {
                             print_peer_table(&names);
                         }
                     }
@@ -1722,15 +2267,19 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                         Some(s) => s.clone(),
                         None => return,
                     };
+                    // Trust-file keys are normalised to lowercase. Normalise the
+                    // signed sender for lookup too, so an uppercase-but-valid
+                    // endorser is not rejected.
+                    let sender_key = normalize_trusted_key(&sender).unwrap_or_else(|| sender.clone());
 
                     // Check if the endorser is trusted
                     let is_trusted = {
                         let tp = trusted_publishers.read().unwrap();
-                        tp.contains(&sender)
+                        tp.contains(&sender_key)
                     };
 
                     if !is_trusted {
-                        println!("\x1b[33m[ENDORSE] PeerEndorse from untrusted sender {}, ignoring\x1b[0m", &sender[..8.min(sender.len())]);
+                        println!("\x1b[33m[ENDORSE] PeerEndorse from untrusted sender {}, ignoring\x1b[0m", sender_prefix(&sender));
                         return;
                     }
 
@@ -1741,29 +2290,40 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                             let mut names = peer_names.write().unwrap();
                             // Store under both sender pubkey (for notification display)
                             // and node_id (for peer table consistency)
-                            let mut changed = upsert_peer_name(&mut names, &sender, &sanitized, now);
-                            changed |= upsert_peer_name(&mut names, &announce.node_id, &sanitized, now);
-                            if changed {
+                            let mut changed = upsert_peer_name(&mut names, &sender_key, &sanitized, now);
+                            if let Ok(node_id) = announce.node_id.parse::<iroh::EndpointId>() {
+                                changed |= upsert_peer_name(&mut names, &node_id.to_string(), &sanitized, now);
+                            }
+                            let evicted = enforce_peer_name_cap(&mut names, MAX_PEER_NAMES);
+                            if changed || evicted > 0 {
                                 print_peer_table(&names);
                             }
                         }
                     }
 
-                    // Add endorsed keys
+                    // Add endorsed keys. A single message may contribute only a
+                    // bounded number of keys, every key must be a 32-byte hex
+                    // pubkey, and the network-fed trust set has a hard ceiling.
                     if let Some(ref node_list) = announce.node_list {
-                        let mut added = 0;
-                        {
+                        let (added, rejected) = {
                             let mut tp = trusted_publishers.write().unwrap();
-                            for key in node_list {
-                                if tp.insert(key.clone()) {
-                                    added += 1;
-                                    println!("\x1b[32m[ENDORSE] Added trusted publisher {} (endorsed by {})\x1b[0m", &key[..8.min(key.len())], &sender[..8.min(sender.len())]);
-                                }
-                            }
+                            apply_endorsements(&mut tp, node_list)
+                        };
+                        if rejected > 0 {
+                            eprintln!(
+                                "\x1b[33m[ENDORSE] Ignored {} invalid or over-cap endorsed key(s) from {}\x1b[0m",
+                                rejected,
+                                sender_prefix(&sender)
+                            );
                         }
                         if added > 0 {
                             let tp = trusted_publishers.read().unwrap();
-                            save_trusted_publishers(trusted_publishers_file, &tp);
+                            if let Err(e) = save_trusted_publishers(trusted_publishers_file, &tp) {
+                                eprintln!(
+                                    "\x1b[35m[WARN] Failed to persist trusted publishers to {}: {}\x1b[0m",
+                                    trusted_publishers_file, e
+                                );
+                            }
                             println!("\x1b[32m[ENDORSE] {} new keys added, {} total trusted publishers\x1b[0m", added, tp.len());
                         }
                     }
@@ -1772,60 +2332,70 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
                 // Fall back to GossipNotification
                 match serde_json::from_slice::<GossipNotification>(raw) {
                     Ok(notif) => {
+                        let accepted = {
+                            let tp = trusted_publishers.read().unwrap();
+                            notification_is_authorized(&notif, &tp, allow_untrusted).is_ok()
+                        };
+                        if !accepted {
+                            return;
+                        }
+
+                        // Health/watchdog/isolation state is only advanced for
+                        // notifications that passed signature and trust checks.
                         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
                         last_notification_time.store(now, Ordering::Relaxed);
                         notifications_received.fetch_add(1, Ordering::Relaxed);
-                        let tp = trusted_publishers.read().unwrap();
-                        if tp.is_empty() || tp.contains(&notif.sender) {
-                            // Sequence gap detection
-                            if let Some(seq) = notif.seq {
-                                let mut last_seqs = last_seq_per_sender.lock().unwrap();
-                                if let Some(&last) = last_seqs.get(&notif.sender) {
-                                    if seq > last + 1 {
-                                        let missed = seq - last - 1;
-                                        eprintln!(
-                                            "\x1b[1;33m[SEQ] Gap from {}: expected seq {}, got {} (missed {})\x1b[0m",
-                                            &notif.sender[..8.min(notif.sender.len())],
-                                            last + 1,
-                                            seq,
-                                            missed
-                                        );
-                                    }
-                                }
-                                last_seqs.insert(notif.sender.clone(), seq);
+                        if let Ok(mut sources) = unique_sources.lock() {
+                            sources.insert(msg.delivered_from.to_string());
+                        }
+
+                        // Sequence gap detection
+                        if let Some(seq) = notif.seq {
+                            let mut last_seqs = last_seq_per_sender.lock().unwrap();
+                            if let Some((last, missed)) = record_sender_sequence(
+                                &mut last_seqs,
+                                &notif.sender,
+                                seq,
+                                now,
+                            ) {
+                                eprintln!(
+                                    "\x1b[1;33m[SEQ] Gap from {}: expected seq {}, got {} (missed {})\x1b[0m",
+                                    sender_prefix(&notif.sender),
+                                    last + 1,
+                                    seq,
+                                    missed
+                                );
                             }
-                            let sender_display = {
-                                let names = peer_names.read().unwrap();
-                                match names.get(&notif.sender) {
-                                    Some(entry) => format!("\"{}\" ({})", entry.name, &notif.sender[..8.min(notif.sender.len())]),
-                                    None => notif.sender[..8.min(notif.sender.len())].to_string(),
-                                }
-                            };
-                            let json = print_notification(&notif, &sender_display);
-                            if let Some(ref tx) = sse_tx {
-                                let _ = tx.send(json);
-                            }
-                            if let Some(ref db_arc) = db {
-                                let db_lock = db_arc.lock().unwrap();
-                                match db_lock.store(
-                                    raw,
-                                    &notif.sender,
-                                    &notif.medium,
-                                    &notif.reason,
-                                    notif.timestamp,
-                                    notif.iris.len(),
-                                ) {
-                                    Ok(true) => println!("\x1b[36m[ARCHIVE] Stored (new)\x1b[0m"),
-                                    Ok(false) => {}
-                                    Err(e) => eprintln!("\x1b[35m[WARN] Archive error: {}\x1b[0m", e),
-                                }
+                        }
+                        let sender_display = {
+                            let names = peer_names.read().unwrap();
+                            display_sender(&notif.sender, &names)
+                        };
+                        let json = print_notification(&notif, &sender_display);
+                        if let Some(ref bus) = sse_bus {
+                            bus.publish(json);
+                        }
+                        if let Some(ref db_arc) = db {
+                            let db_lock = db_arc.lock().unwrap();
+                            match db_lock.store(
+                                raw,
+                                &notif.sender,
+                                &notif.medium,
+                                &notif.reason,
+                                notif.timestamp,
+                                notif.iris.len(),
+                            ) {
+                                Ok(true) => println!("\x1b[36m[ARCHIVE] Stored (new)\x1b[0m"),
+                                Ok(false) => {}
+                                Err(e) => eprintln!("\x1b[35m[WARN] Archive error: {}\x1b[0m", e),
                             }
                         }
                     }
                     Err(e) => {
+                        let preview = String::from_utf8_lossy(raw);
                         eprintln!(
                             "\x1b[35m[WARN] failed to parse notification: {e}\n  raw: {}\x1b[0m",
-                            String::from_utf8_lossy(raw)
+                            sanitize_remote_display(&preview)
                         );
                     }
                 }
@@ -1864,10 +2434,43 @@ fn handle_event(event: Event, peers_file: &str, my_node_id: &iroh::EndpointId, t
         Event::Lagged => {
             eprintln!("\x1b[35m[WARN] lagged — missed some messages\x1b[0m");
         }
-        // iroh-gossip 0.103 marks `Event` as non-exhaustive. A later
-        // variant has no effect on the listener.
+        // Future Event variants have no effect on the listener.
         _ => {}
     }
+}
+
+/// Decide whether an incoming notification may be printed, streamed, archived,
+/// or counted. The ed25519 signature is mandatory; the trusted-publisher set is
+/// an additional restriction unless `allow_untrusted` is set.
+fn notification_is_authorized(
+    notif: &GossipNotification,
+    trusted_publishers: &HashSet<String>,
+    allow_untrusted: bool,
+) -> Result<(), String> {
+    match notif.verify_signature() {
+        Ok(true) => {}
+        Ok(false) => return Err("missing signature".to_string()),
+        Err(e) => return Err(format!("invalid signature: {e}")),
+    }
+    if !allow_untrusted {
+        let sender = notif.sender.to_ascii_lowercase();
+        if !trusted_publishers.contains(&sender) {
+            return Err("sender is not a trusted publisher".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Parse and authenticate one archive-sync payload. Returns `None` for
+/// malformed payloads, missing/invalid signatures, or untrusted senders.
+fn parse_authorized_notification(
+    payload: &[u8],
+    trusted_publishers: &HashSet<String>,
+    allow_untrusted: bool,
+) -> Option<GossipNotification> {
+    let notif = serde_json::from_slice::<GossipNotification>(payload).ok()?;
+    notification_is_authorized(&notif, trusted_publishers, allow_untrusted).ok()?;
+    Some(notif)
 }
 
 //Pretty print messages
@@ -1888,78 +2491,357 @@ fn print_notification(notif: &GossipNotification, sender_display: &str) -> Strin
     json_string
 }
 
-// Sanitize a friendly name received from a remote peer: strip control chars, limit to 64 chars
-fn sanitize_friendly_name(name: &str) -> String {
-    name.chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect::<String>()
-        .trim()
-        .to_string()
+/// Longest remote-origin string kept for terminal/log display.
+const REMOTE_DISPLAY_MAX_CHARS: usize = 256;
+
+/// Sanitize a remote-origin string for terminal/log display. Control
+/// characters are escaped so they can never emit ANSI sequences or newlines,
+/// and the output is capped to bound log size.
+fn sanitize_remote_display(input: &str) -> String {
+    sanitize_remote_display_capped(input, REMOTE_DISPLAY_MAX_CHARS)
 }
+
+fn sanitize_remote_display_capped(input: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in input.chars() {
+        for escaped in c.escape_debug() {
+            if used >= max_chars {
+                return out;
+            }
+            out.push(escaped);
+            used += 1;
+        }
+    }
+    out
+}
+
+/// Short, sanitized display form of a sender pubkey (or arbitrary claimed
+/// sender string). Character-based so non-ASCII input can never split a
+/// UTF-8 boundary.
+fn sender_prefix(sender: &str) -> String {
+    sanitize_remote_display_capped(sender, 8)
+}
+
+fn display_sender(sender: &str, names: &HashMap<String, PeerNameEntry>) -> String {
+    let prefix = sender_prefix(sender);
+    match names.get(sender) {
+        Some(entry) => format!("\"{}\" ({prefix})", entry.name),
+        None => prefix,
+    }
+}
+
+/// Catch-up cursor derived from the local archive: the latest stored
+/// notification timestamp minus an overlap window. The overlap re-fetches a
+/// bounded tail so clock skew or late rows cannot strand history behind the
+/// cursor; duplicates are ignored by content hash. With no archive, request the
+/// last day as before.
+fn catchup_since_from_latest(latest: Option<u64>, now: u64) -> u64 {
+    match latest {
+        Some(ts) => ts.saturating_sub(CATCHUP_CURSOR_OVERLAP_SECS),
+        None => now.saturating_sub(86_400),
+    }
+}
+
+/// Catch-up frames must fit the live gossip transport limit (64 KiB).
+fn archive_sync_payload_len_ok(len: usize) -> bool {
+    len > 0 && len <= MAX_GOSSIP_MESSAGE_BYTES
+}
+
+// Sanitize a friendly name received from a remote peer: escape control chars, limit to 64 chars
+fn sanitize_friendly_name(name: &str) -> String {
+    sanitize_remote_display_capped(name, 64).trim().to_string()
+}
+
+// Peer names arrive from the network, so the table is both capped and
+// rate-limited: a peer rotating identities cannot produce O(N^2) log volume.
+static LAST_PEER_TABLE_PRINT: Mutex<Option<Instant>> = Mutex::new(None);
+static SUPPRESSED_PEER_TABLE_PRINTS: AtomicU64 = AtomicU64::new(0);
 
 fn print_peer_table(names: &HashMap<String, PeerNameEntry>) {
-    println!("\x1b[36m--- Known peers ({}) ---\x1b[0m", names.len());
-    for (key, entry) in names {
-        let short_key = &key[..16.min(key.len())];
-        println!("\x1b[36m  \"{}\"  -> {}...\x1b[0m", entry.name, short_key);
+    let now = Instant::now();
+    let mut last = LAST_PEER_TABLE_PRINT.lock().unwrap();
+    if let Some(previous) = *last {
+        if now.duration_since(previous)
+            < std::time::Duration::from_secs(PEER_TABLE_PRINT_INTERVAL_SECS)
+        {
+            SUPPRESSED_PEER_TABLE_PRINTS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
-    println!("\x1b[36m---\x1b[0m");
+    *last = Some(now);
+    let suppressed = SUPPRESSED_PEER_TABLE_PRINTS.swap(0, Ordering::Relaxed);
+    print!("{}", format_peer_table(names, suppressed));
 }
 
-// Compare two semver-style version strings (e.g. "0.1.4").
-// Returns true if `remote` is strictly newer than `local`.
+/// Format at most PEER_TABLE_MAX_ROWS entries (newest first) so log output is
+/// O(1) in the number of known peers.
+fn format_peer_table(names: &HashMap<String, PeerNameEntry>, suppressed: u64) -> String {
+    let mut entries: Vec<(&String, &PeerNameEntry)> = names.iter().collect();
+    entries.sort_by(|a, b| {
+        b.1.last_seen
+            .cmp(&a.1.last_seen)
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let shown = entries.len().min(PEER_TABLE_MAX_ROWS);
+
+    let mut out = format!(
+        "\x1b[36m--- Known peers ({}; showing {}) ---\x1b[0m\n",
+        names.len(),
+        shown
+    );
+    for (key, entry) in entries.iter().take(shown) {
+        let short_key = sanitize_remote_display_capped(key, 16);
+        out.push_str(&format!(
+            "\x1b[36m  \"{}\"  -> {}...\x1b[0m\n",
+            entry.name, short_key
+        ));
+    }
+    if entries.len() > shown {
+        out.push_str(&format!(
+            "\x1b[36m  ... and {} more\x1b[0m\n",
+            entries.len() - shown
+        ));
+    }
+    if suppressed > 0 {
+        out.push_str(&format!(
+            "\x1b[90m  ({} table update(s) suppressed in the last {}s)\x1b[0m\n",
+            suppressed, PEER_TABLE_PRINT_INTERVAL_SECS
+        ));
+    }
+    out.push_str("\x1b[36m---\x1b[0m\n");
+    out
+}
+
+// Compare two semver-style version strings (e.g. "0.1.4" or "0.15.1-alpha.3").
+// Returns true if `remote` is strictly newer than `local`. Build metadata is
+// ignored; a release outranks any pre-release of the same core version.
 fn version_is_newer(remote: &str, local: &str) -> bool {
-    let parse = |s: &str| -> Vec<u64> {
-        s.split('.').filter_map(|p| p.parse().ok()).collect()
-    };
-    let r = parse(remote);
-    let l = parse(local);
-    for i in 0..r.len().max(l.len()) {
-        let rv = r.get(i).copied().unwrap_or(0);
-        let lv = l.get(i).copied().unwrap_or(0);
-        if rv > lv { return true; }
-        if rv < lv { return false; }
-    }
-    false
+    compare_versions(remote, local) == std::cmp::Ordering::Greater
 }
 
-// Load trusted keys from a text file (one hex pubkey per line, # comments allowed).
-fn load_trusted_keys(path: &str) -> HashSet<String> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect()
-}
+fn compare_versions(remote: &str, local: &str) -> std::cmp::Ordering {
+    let (r_core, r_pre) = parse_version(remote);
+    let (l_core, l_pre) = parse_version(local);
 
-//Load trusted sender public keys from the trusted sender file
-//Returns empty HashSet if the file doesn't exist or is empty
-fn load_trusted_publishers(path: &str) -> HashSet<String> {
-    let contents = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return HashSet::new(),
-    };
-    contents
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect()
-}
-
-//Save trusted publishers to file (atomic overwrite)
-fn save_trusted_publishers(path: &str, peers: &HashSet<String>) {
-    if let Some(parent) = Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
+    for i in 0..r_core.len().max(l_core.len()) {
+        let rv = r_core.get(i).copied().unwrap_or(0);
+        let lv = l_core.get(i).copied().unwrap_or(0);
+        match rv.cmp(&lv) {
+            std::cmp::Ordering::Equal => {}
+            other => return other,
         }
     }
-    if let Ok(mut f) = fs::File::create(path) {
-        for key in peers {
-            let _ = writeln!(f, "{}", key);
+
+    match (r_pre, l_pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        // A release is newer than any pre-release with the same core version.
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(r), Some(l)) => compare_prerelease(&r, &l),
+    }
+}
+
+fn parse_version(version: &str) -> (Vec<u64>, Option<Vec<String>>) {
+    let version = version.trim().trim_start_matches('v');
+    // Build metadata (`+...`) does not affect precedence.
+    let version = version.split('+').next().unwrap_or(version);
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let core: Vec<u64> = core
+        .split('.')
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect();
+    let pre = pre
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split('.').map(str::to_string).collect());
+    (core, pre)
+}
+
+fn compare_prerelease(remote: &[String], local: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    for i in 0..remote.len().max(local.len()) {
+        match (remote.get(i), local.get(i)) {
+            (None, None) => return Ordering::Equal,
+            // A shorter pre-release list is lower when all preceding
+            // identifiers are equal (alpha < alpha.1).
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(r), Some(l)) => {
+                let ordering = match (r.parse::<u64>(), l.parse::<u64>()) {
+                    // Numeric identifiers compare numerically.
+                    (Ok(rn), Ok(ln)) => rn.cmp(&ln),
+                    // Numeric identifiers rank below alphanumeric ones.
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => r.cmp(l),
+                };
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
         }
     }
+    Ordering::Equal
+}
+
+#[derive(Debug)]
+enum TrustFileError {
+    Missing(String, std::io::Error),
+    Unreadable(String, std::io::Error),
+    InvalidKey { path: String, line: usize, key: String },
+}
+
+impl std::fmt::Display for TrustFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TrustFileError::Missing(path, e) => {
+                write!(f, "trusted key file {path} not found: {e}")
+            }
+            TrustFileError::Unreadable(path, e) => {
+                write!(f, "cannot read trusted key file {path}: {e}")
+            }
+            TrustFileError::InvalidKey { path, line, key } => write!(
+                f,
+                "invalid trusted key in {path} at line {line}: \"{key}\" is not 64 hexadecimal characters"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TrustFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            TrustFileError::Missing(_, e) | TrustFileError::Unreadable(_, e) => Some(e),
+            TrustFileError::InvalidKey { .. } => None,
+        }
+    }
+}
+
+/// Validate and normalise a trusted key: 64 hex characters, stored lowercase.
+fn normalize_trusted_key(key: &str) -> Option<String> {
+    let key = key.trim();
+    if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(key.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn parse_trusted_keys(path: &str, contents: &str) -> Result<HashSet<String>, TrustFileError> {
+    let mut keys = HashSet::new();
+    for (idx, line) in contents.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match normalize_trusted_key(line) {
+            Some(key) => {
+                keys.insert(key);
+            }
+            None => {
+                return Err(TrustFileError::InvalidKey {
+                    path: path.to_string(),
+                    line: idx + 1,
+                    key: line.to_string(),
+                });
+            }
+        }
+    }
+    Ok(keys)
+}
+
+// Load trusted keys from a text file (one 64-char hex pubkey per line, # comments allowed).
+fn load_trusted_keys(path: &str) -> Result<HashSet<String>, TrustFileError> {
+    let contents = fs::read_to_string(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            TrustFileError::Missing(path.to_string(), e)
+        } else {
+            TrustFileError::Unreadable(path.to_string(), e)
+        }
+    })?;
+    parse_trusted_keys(path, &contents)
+}
+
+// Load trusted publisher public keys. A missing or unreadable configured file is
+// an error: the caller decides whether --allow-untrusted makes that acceptable.
+fn load_trusted_publishers(path: &str) -> Result<HashSet<String>, TrustFileError> {
+    load_trusted_keys(path)
+}
+
+/// Resolve startup trust policy. A missing/unreadable/malformed file fails closed
+/// unless the operator explicitly opted into accepting any valid signature.
+fn resolve_trusted_publishers(path: &str, allow_untrusted: bool) -> anyhow::Result<HashSet<String>> {
+    match load_trusted_publishers(path) {
+        Ok(keys) => Ok(keys),
+        Err(e) if allow_untrusted => {
+            eprintln!(
+                "\x1b[33m[WARN] {e}; continuing because --allow-untrusted is set\x1b[0m"
+            );
+            Ok(HashSet::new())
+        }
+        Err(e) => Err(anyhow::Error::new(e).context(format!(
+            "refusing to start with an unusable trusted-publishers file; fix {path} or pass --allow-untrusted"
+        ))),
+    }
+}
+
+// Save trusted publishers atomically: write a sibling temp file, fsync it, then
+// rename it over the live file. A crash can leave the old list intact but never
+// a truncated trust list.
+fn save_trusted_publishers(path: &str, peers: &HashSet<String>) -> std::io::Result<()> {
+    let path = Path::new(path);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "trusted-publishers path has no file name",
+        )
+    })?;
+    let tmp_path = parent.join(format!(
+        ".{}.tmp-{}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+
+    let mut keys: Vec<&String> = peers.iter().collect();
+    keys.sort_unstable();
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        for key in &keys {
+            writeln!(f, "{}", key)?;
+        }
+        f.sync_all()
+    })();
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    // Keep the existing file's mode across the replacement when possible.
+    if let Ok(metadata) = fs::metadata(path) {
+        let _ = fs::set_permissions(&tmp_path, metadata.permissions());
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    // Best-effort directory fsync so the rename itself survives a crash.
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 //Load known peers from a text file
@@ -2050,9 +2932,19 @@ async fn join_peers_timeout(
     }
 }
 
+// Network-fed state bounds. These maps are reachable by any gossip peer.
+const MAX_PEER_NAMES: usize = 512;
+const PEER_TABLE_MAX_ROWS: usize = 20;
+const PEER_TABLE_PRINT_INTERVAL_SECS: u64 = 30;
+const MAX_TRACKED_SEQUENCE_SENDERS: usize = 1024;
+const SEQUENCE_TRACKER_TTL_SECS: u64 = 3600;
+const MAX_ENDORSED_KEYS_PER_MESSAGE: usize = 32;
+const MAX_NETWORK_TRUSTED_PUBLISHERS: usize = 4096;
+
 /// A peer's display name plus when we last heard an announce/endorse naming it.
 /// Entries silent for longer than PEER_NAME_TTL_SECS are aged out so ephemeral
 /// node identities (e.g. containers without a persistent key) don't accumulate.
+#[derive(Clone)]
 pub struct PeerNameEntry {
     pub name: String,
     pub last_seen: u64,
@@ -2073,6 +2965,118 @@ fn upsert_peer_name(names: &mut HashMap<String, PeerNameEntry>, key: &str, name:
     let changed = names.get(key).is_none_or(|e| e.name != name);
     names.insert(key.to_string(), PeerNameEntry { name: name.to_string(), last_seen: now });
     changed
+}
+
+/// Keep the peer-name map bounded under identity churn. Oldest `last_seen`
+/// entries are evicted first. Returns how many entries were removed.
+fn enforce_peer_name_cap(names: &mut HashMap<String, PeerNameEntry>, max: usize) -> usize {
+    if names.len() <= max {
+        return 0;
+    }
+    let mut by_age: Vec<(String, u64)> = names
+        .iter()
+        .map(|(key, entry)| (key.clone(), entry.last_seen))
+        .collect();
+    by_age.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let to_remove = names.len() - max;
+    for (key, _) in by_age.into_iter().take(to_remove) {
+        names.remove(&key);
+    }
+    to_remove
+}
+
+/// Per-sender gossip sequence state used for gap detection. Bounded and
+/// TTL-pruned because senders are network-fed.
+#[derive(Debug, Clone, Copy)]
+struct SenderSequence {
+    seq: u64,
+    last_seen: u64,
+}
+
+/// Record a sender's sequence number, returning `(previous_seq, missed)` when
+/// the new sequence skips ahead. Evicts the oldest senders when the map is at
+/// its cap; stale entries are pruned first.
+fn record_sender_sequence(
+    seqs: &mut HashMap<String, SenderSequence>,
+    sender: &str,
+    seq: u64,
+    now: u64,
+) -> Option<(u64, u64)> {
+    if !seqs.contains_key(sender) && seqs.len() >= MAX_TRACKED_SEQUENCE_SENDERS {
+        seqs.retain(|_, e| now.saturating_sub(e.last_seen) <= SEQUENCE_TRACKER_TTL_SECS);
+        while seqs.len() >= MAX_TRACKED_SEQUENCE_SENDERS {
+            let oldest = seqs
+                .iter()
+                .min_by(|a, b| {
+                    a.1.last_seen
+                        .cmp(&b.1.last_seen)
+                        .then_with(|| a.0.cmp(b.0))
+                })
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    seqs.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    let gap = seqs.get(sender).and_then(|previous| {
+        if seq > previous.seq.saturating_add(1) {
+            Some((previous.seq, seq - previous.seq - 1))
+        } else {
+            None
+        }
+    });
+
+    seqs.insert(
+        sender.to_string(),
+        SenderSequence {
+            seq,
+            last_seen: now,
+        },
+    );
+    gap
+}
+
+/// A trusted-publisher key must be a 32-byte ed25519 public key in hex.
+#[cfg(test)]
+fn is_valid_pubkey_hex(key: &str) -> bool {
+    normalize_trusted_key(key).is_some()
+}
+
+/// Apply keys from one PeerEndorse. Returns `(added, rejected)`. Keys are
+/// validated before insertion, a single message may add at most
+/// MAX_ENDORSED_KEYS_PER_MESSAGE, and the network-fed set is capped at
+/// MAX_NETWORK_TRUSTED_PUBLISHERS (operator-provided file entries are not
+/// discarded).
+fn apply_endorsements(tp: &mut HashSet<String>, node_list: &[String]) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut accepted_from_message = 0usize;
+    let mut rejected = 0usize;
+
+    for key in node_list {
+        let Some(key) = normalize_trusted_key(key) else {
+            rejected += 1;
+            continue;
+        };
+        if tp.contains(&key) {
+            continue;
+        }
+        if accepted_from_message >= MAX_ENDORSED_KEYS_PER_MESSAGE
+            || tp.len() >= MAX_NETWORK_TRUSTED_PUBLISHERS
+        {
+            rejected += 1;
+            continue;
+        }
+        tp.insert(key);
+        added += 1;
+        accepted_from_message += 1;
+    }
+
+    (added, rejected)
 }
 
 /// LRU update of the known-peers list: a re-sighted peer moves to the end, a new
@@ -2124,6 +3128,22 @@ fn choose_discriminator(
         .find(|s| !s.is_empty())
 }
 
+/// Only trust an announced node ID when it matches the transport-authenticated
+/// peer that delivered the gossip message. Relayed announces may still be
+/// displayed, but their claimed ID must not be persisted or used as a peer-table
+/// key: only `NeighborUp` and matching direct announces are authenticated.
+fn validated_announce_node_id(
+    announced: &str,
+    delivered_from: &iroh::EndpointId,
+) -> Option<iroh::EndpointId> {
+    let node_id: iroh::EndpointId = announced.parse().ok()?;
+    if node_id == *delivered_from {
+        Some(node_id)
+    } else {
+        None
+    }
+}
+
 //Record a peer sighting in the known-peers file: new peers append, re-sighted
 //peers move to the end (LRU) so churn from ephemeral nodes can't evict stable peers.
 fn save_peer_if_new(path: &str, node_id: &iroh::EndpointId, my_node_id: &iroh::EndpointId) {
@@ -2157,10 +3177,51 @@ fn save_peer_if_new(path: &str, node_id: &iroh::EndpointId, my_node_id: &iroh::E
     }
 }
 
+/// Best-effort tighten an existing node-key file to owner-only permissions.
+/// New keys are written with 0600 directly; this covers keys created by older
+/// versions or copied in with a permissive mode.
+#[cfg(unix)]
+fn harden_node_key_permissions(path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(metadata) = fs::metadata(path) else {
+        return;
+    };
+    if !metadata.is_file() {
+        return;
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 == 0 {
+        return;
+    }
+    match fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        Ok(()) => eprintln!(
+            "\x1b[33m[WARN] Tightened node key permissions on {} from {:o} to 0600\x1b[0m",
+            path, mode
+        ),
+        Err(e) => eprintln!(
+            "\x1b[33m[WARN] Node key {} has mode {:o} and could not be tightened to 0600: {}\x1b[0m",
+            path, mode, e
+        ),
+    }
+}
+
+#[cfg(not(unix))]
+fn harden_node_key_permissions(_path: &str) {}
+
 //Load a persistent iroh node key from `path` or generate a new one and save it
 //So we can be the same node identity every time
 fn load_or_create_node_key(path: &str) -> anyhow::Result<SecretKey> {
     if Path::new(path).exists() {
+        if path == DEFAULT_NODE_KEY_FILE {
+            eprintln!(
+                "\x1b[33m[WARN] Using the committed sample node key '{}' — its private key is \
+                 public and test-only. Set IROH_NODE_KEY_FILE (or --iroh-node-key-file) to a \
+                 private path for a real deployment.\x1b[0m",
+                path
+            );
+        }
+        harden_node_key_permissions(path);
         let raw = fs::read(path)?;
         // Try string-based parse first (backward compat with iroh 0.32 format)
         if let Ok(s) = std::str::from_utf8(&raw) {
@@ -2181,10 +3242,30 @@ fn load_or_create_node_key(path: &str) -> anyhow::Result<SecretKey> {
                 fs::create_dir_all(parent)?;
             }
         }
-        fs::write(path, key.to_bytes())?;
+        write_node_key_file(path, &key.to_bytes())?;
         println!("  Generated new iroh node key -> {}", path);
         Ok(key)
     }
+}
+
+/// Write a new node key with owner-only permissions. The explicit permission
+/// reset also covers a restrictive-but-not-0600 umask.
+fn write_node_key_file(path: &str, bytes: &[u8; 32]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 /// Spawn an async task that processes incoming gossip events. Called on startup
@@ -2195,11 +3276,12 @@ fn spawn_receive_task(
     my_node_id: iroh::EndpointId,
     trusted_publishers: Arc<RwLock<HashSet<String>>>,
     trusted_publishers_file: String,
+    allow_untrusted: bool,
     last_notification_time: Arc<AtomicU64>,
     db: Option<Arc<Mutex<archive::Archive>>>,
     neighbor_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<iroh::EndpointId>>>>,
     peer_names: Arc<RwLock<HashMap<String, PeerNameEntry>>>,
-    sse_tx: Option<tokio::sync::broadcast::Sender<String>>,
+    sse_bus: Option<Arc<sse::SseBus>>,
     notifications_received: Arc<AtomicU64>,
     reconnect_failures: Arc<AtomicU64>,
     reconnect_requested: Arc<AtomicBool>,
@@ -2210,13 +3292,21 @@ fn spawn_receive_task(
     neighbor_count: Arc<AtomicU32>,
     neighbor_ids: Arc<RwLock<HashSet<String>>>,
     unique_sources: Arc<Mutex<HashSet<String>>>,
-    last_seq_per_sender: Arc<Mutex<HashMap<String, u64>>>,
+    last_seq_per_sender: Arc<Mutex<HashMap<String, SenderSequence>>>,
     trusted_monitors: Arc<RwLock<HashSet<String>>>,
     shared_sender: Arc<tokio::sync::RwLock<GossipSender>>,
 ) {
     tokio::spawn(async move {
         let my_node_id_str = my_node_id.to_string();
         loop {
+            // Stop promptly if a newer receive task has been spawned (reconnect happened).
+            // Checked at the top of every iteration — including the 30s-timeout path — so a
+            // stale task can't linger forever holding the old GossipReceiver and pinning the
+            // old gossip actor + endpoint in memory.
+            if receive_generation_counter.load(Ordering::Relaxed) != receive_generation {
+                println!("\x1b[33m[RECV] Stale receive task (gen {}) stopping, newer generation active.\x1b[0m", receive_generation);
+                return;
+            }
             // Use a short timeout so we can periodically check last_notification_time.
             // We can't use a long heartbeat on receiver.next() because gossip housekeeping
             // events (NeighborUp/Down, Prune) would reset it even when no real messages flow.
@@ -2240,11 +3330,6 @@ fn spawn_receive_task(
                     continue; // timeout but last_notification_time is recent — keep waiting
                 }
             };
-            // Stop processing if a newer receive task has been spawned (reconnect happened)
-            if receive_generation_counter.load(Ordering::Relaxed) != receive_generation {
-                println!("\x1b[33m[RECV] Stale receive task (gen {}) stopping, newer generation active.\x1b[0m", receive_generation);
-                return;
-            }
             match event {
                 Ok(ref ev) => {
                     match ev {
@@ -2257,9 +3342,6 @@ fn spawn_receive_task(
                             neighbor_ids.write().unwrap().remove(&id.to_string());
                         }
                         Event::Received(msg) => {
-                            if let Ok(mut sources) = unique_sources.lock() {
-                                sources.insert(msg.delivered_from.to_string());
-                            }
                             // Try PeerSuggest before passing to handle_event
                             if let Ok(suggest) = serde_json::from_slice::<PeerSuggest>(&msg.content) {
                                 if suggest.msg_type == "peer_suggest" {
@@ -2279,7 +3361,7 @@ fn spawn_receive_task(
                                                         if !peers.is_empty() {
                                                             println!(
                                                                 "\x1b[1;36m[SUGGEST] Received peer suggestion from trusted monitor {}: joining {} peers (reason: {})\x1b[0m",
-                                                                &suggest.sender[..8], peers.len(), suggest.reason
+                                                                sender_prefix(&suggest.sender), peers.len(), sanitize_remote_display(&suggest.reason)
                                                             );
                                                             let sender = shared_sender.read().await;
                                                             if let Err(e) = join_peers_timeout(&sender, peers).await {
@@ -2300,6 +3382,7 @@ fn spawn_receive_task(
                                 }
                             }
                         }
+                        // Other Event variants need no peer bookkeeping.
                         _ => {}
                     }
                 }
@@ -2316,9 +3399,11 @@ fn spawn_receive_task(
                     &db,
                     &neighbor_tx,
                     &peer_names,
-                    &sse_tx,
+                    &sse_bus,
                     &notifications_received,
                     &last_seq_per_sender,
+                    &unique_sources,
+                    allow_untrusted,
                 ),
                 Err(e) => {
                     eprintln!("\x1b[35m[WARN] Gossip receiver error: {}\x1b[0m", e);
@@ -2344,11 +3429,9 @@ mod tests {
     use super::*;
     use sha2::Digest;
 
-    /// iroh 1.4.0 bounds the retry queue of a path that cannot open
-    /// (n0-computer/iroh#4551). Before 1.4.0 the queue grows exponentially
-    /// and the listener memory doubles each 333 milliseconds
-    /// (n0-computer/iroh#4390). The queue is a private field of an iroh
-    /// actor, so this test examines the resolved iroh version in the lock file.
+    /// iroh 1.4.0 limits the retry queue for a path that cannot open (n0-computer/iroh#4551).
+    /// Before 1.4.0, the queue grows exponentially and listener memory doubles each 333 milliseconds (n0-computer/iroh#4390).
+    /// The queue is private, so this test examines the resolved iroh version in Cargo.lock.
     #[test]
     fn lock_file_resolves_iroh_with_the_bounded_retry_queue() {
         let lock = include_str!("../../Cargo.lock");
@@ -2371,15 +3454,6 @@ mod tests {
             "iroh {version} has the unbounded retry queue of n0-computer/iroh#4390. \
              Keep iroh at 1.4.0 or newer in podping-gossipwatcher/Cargo.toml."
         );
-    }
-
-    #[test]
-    fn archive_retention_defaults_to_30_days_and_0_keeps_everything() {
-        assert_eq!(archive_retention_days(None), 30);
-        assert_eq!(archive_retention_days(Some("")), 30);
-        assert_eq!(archive_retention_days(Some("14")), 14);
-        assert_eq!(archive_retention_days(Some("0")), 0);
-        assert_eq!(archive_retention_days(Some("thirty")), 30);
     }
 
     #[test]
@@ -2478,6 +3552,124 @@ mod tests {
     }
 
     #[test]
+    fn peer_name_cap_evicts_oldest_entries() {
+        let mut names = HashMap::new();
+        for i in 0..(MAX_PEER_NAMES + 10) {
+            upsert_peer_name(&mut names, &format!("k{i:04}"), "peer", i as u64);
+        }
+
+        let removed = enforce_peer_name_cap(&mut names, MAX_PEER_NAMES);
+        assert_eq!(removed, 10);
+        assert_eq!(names.len(), MAX_PEER_NAMES);
+        for i in 0..10 {
+            assert!(!names.contains_key(&format!("k{i:04}")));
+        }
+        assert!(names.contains_key("k0010"));
+    }
+
+    #[test]
+    fn peer_table_format_is_bounded_and_summarises() {
+        let mut names = HashMap::new();
+        for i in 0..100 {
+            names.insert(
+                format!("k{i:04}"),
+                PeerNameEntry {
+                    name: format!("peer-{i}"),
+                    last_seen: i as u64,
+                },
+            );
+        }
+
+        let out = format_peer_table(&names, 7);
+        assert!(out.contains("Known peers (100; showing 20)"));
+        assert!(out.contains("... and 80 more"));
+        assert!(out.contains("7 table update(s) suppressed"));
+        assert_eq!(out.matches("  -> ").count(), PEER_TABLE_MAX_ROWS);
+    }
+
+    #[test]
+    fn sequence_tracker_detects_gaps_and_evicts_over_cap() {
+        let mut seqs = HashMap::new();
+        assert_eq!(record_sender_sequence(&mut seqs, "a", 1, 100), None);
+        assert_eq!(
+            record_sender_sequence(&mut seqs, "a", 3, 101),
+            Some((1, 1))
+        );
+
+        for i in 0..MAX_TRACKED_SEQUENCE_SENDERS {
+            record_sender_sequence(&mut seqs, &format!("s{i}"), 1, 200);
+        }
+        assert_eq!(seqs.len(), MAX_TRACKED_SEQUENCE_SENDERS);
+        assert!(!seqs.contains_key("a"), "oldest sender should be evicted");
+    }
+
+    #[test]
+    fn sequence_tracker_prunes_stale_senders_under_pressure() {
+        let mut seqs = HashMap::new();
+        for i in 0..MAX_TRACKED_SEQUENCE_SENDERS {
+            record_sender_sequence(&mut seqs, &format!("s{i}"), 1, 100);
+        }
+        record_sender_sequence(
+            &mut seqs,
+            "new",
+            1,
+            100 + SEQUENCE_TRACKER_TTL_SECS + 1,
+        );
+        assert_eq!(seqs.len(), 1);
+        assert!(seqs.contains_key("new"));
+    }
+
+    #[test]
+    fn pubkey_validation_requires_32_byte_hex() {
+        assert!(is_valid_pubkey_hex(&"ab".repeat(32)));
+        assert!(is_valid_pubkey_hex(&"AB".repeat(32)));
+        assert!(!is_valid_pubkey_hex(&"ab".repeat(31)));
+        assert!(!is_valid_pubkey_hex(&"ab".repeat(33)));
+        assert!(!is_valid_pubkey_hex(&"zz".repeat(32)));
+        assert!(!is_valid_pubkey_hex(""));
+    }
+
+    #[test]
+    fn endorsements_cap_per_message() {
+        let mut tp = HashSet::new();
+        let list: Vec<String> = (0..50).map(|i| format!("{:064x}", i + 1)).collect();
+
+        let (added, rejected) = apply_endorsements(&mut tp, &list);
+        assert_eq!(added, MAX_ENDORSED_KEYS_PER_MESSAGE);
+        assert_eq!(rejected, 50 - MAX_ENDORSED_KEYS_PER_MESSAGE);
+        assert_eq!(tp.len(), MAX_ENDORSED_KEYS_PER_MESSAGE);
+    }
+
+    #[test]
+    fn endorsements_reject_invalid_keys() {
+        let mut tp = HashSet::new();
+        let list = vec![
+            "zz".repeat(32),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "ab".repeat(32),
+        ];
+
+        let (added, rejected) = apply_endorsements(&mut tp, &list);
+        assert_eq!(added, 1);
+        assert_eq!(rejected, 3);
+        assert_eq!(tp.len(), 1);
+    }
+
+    #[test]
+    fn endorsements_respect_total_trust_cap() {
+        let mut tp: HashSet<String> = (0..MAX_NETWORK_TRUSTED_PUBLISHERS)
+            .map(|i| format!("{:064x}", i + 1))
+            .collect();
+        let list = vec![format!("{:064x}", MAX_NETWORK_TRUSTED_PUBLISHERS + 1)];
+
+        let (added, rejected) = apply_endorsements(&mut tp, &list);
+        assert_eq!(added, 0);
+        assert_eq!(rejected, 1);
+        assert_eq!(tp.len(), MAX_NETWORK_TRUSTED_PUBLISHERS);
+    }
+
+    #[test]
     fn known_peer_resighting_moves_it_to_end_of_list() {
         let peers = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         let (updated, is_new) = update_known_peers_list(peers, "a", 15).unwrap();
@@ -2523,4 +3715,652 @@ mod tests {
         assert_eq!(choose_discriminator(s(""), s(""), s("p")), s("p"));
         assert_eq!(choose_discriminator(None, None, None), None);
     }
+
+    #[test]
+    fn clap_handles_help_and_version_without_an_argv_pre_scan() {
+        for flag in ["--help", "-h"] {
+            let err = CliArgs::try_parse_from(["podping-gossipwatcher", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "flag {flag}");
+        }
+        for flag in ["--version", "-V", "-v"] {
+            let err = CliArgs::try_parse_from(["podping-gossipwatcher", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion, "flag {flag}");
+        }
+    }
+
+    #[test]
+    fn cli_rejects_zero_and_oversized_sse_buffers() {
+        for value in ["0", "999999999"] {
+            let err = CliArgs::try_parse_from([
+                "podping-gossipwatcher",
+                "--sse-buffer-size",
+                value,
+            ])
+            .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "SSE_BUFFER_SIZE={value} should be rejected"
+            );
+        }
+        assert!(CliArgs::try_parse_from([
+            "podping-gossipwatcher",
+            "--sse-buffer-size",
+            "1000"
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn cli_rejects_invalid_sse_bind_addr() {
+        let err = CliArgs::try_parse_from([
+            "podping-gossipwatcher",
+            "--sse-bind-addr",
+            "not-an-address",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn cli_accepts_isolation_settings() {
+        let args = CliArgs::try_parse_from([
+            "podping-gossipwatcher",
+            "--isolation-check-interval",
+            "60",
+            "--isolation-min-unique-peers",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(args.isolation_check_interval, 60);
+        assert_eq!(args.isolation_min_unique_peers, 1);
+    }
+
+    #[test]
+    fn release_version_outranks_its_prerelease() {
+        assert!(version_is_newer("0.15.1", "0.15.1-alpha.3"));
+        assert!(!version_is_newer("0.15.1-alpha.3", "0.15.1"));
+        assert!(version_is_newer("0.15.1", "0.15.1-rc.1"));
+        assert!(version_is_newer("0.16.0-alpha.1", "0.15.1"));
+        assert!(!version_is_newer("0.15.0", "0.15.1"));
+    }
+
+    #[test]
+    fn prerelease_identifiers_follow_semver_ordering() {
+        assert!(version_is_newer("0.15.1-alpha.10", "0.15.1-alpha.3"));
+        assert!(!version_is_newer("0.15.1-alpha.3", "0.15.1-alpha.10"));
+        assert!(version_is_newer("0.15.1-beta", "0.15.1-alpha.9"));
+        assert!(!version_is_newer("0.15.1-alpha", "0.15.1-alpha.1"));
+        assert!(version_is_newer("0.15.1-alpha.1", "0.15.1-alpha"));
+        // Numeric identifiers rank below alphanumeric identifiers.
+        assert!(version_is_newer("0.15.1-alpha.x", "0.15.1-alpha.9"));
+    }
+
+    #[test]
+    fn build_metadata_and_leading_v_do_not_affect_precedence() {
+        assert!(!version_is_newer("0.15.1+build.5", "0.15.1"));
+        assert!(!version_is_newer("0.15.1", "0.15.1+build.5"));
+        assert!(version_is_newer("v0.16.0", "0.15.1"));
+    }
+
+    #[test]
+    fn newly_created_node_key_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "podping-node-key-{}-{nanos}",
+            std::process::id()
+        ));
+        let path = path.to_str().unwrap();
+
+        let key = load_or_create_node_key(path).unwrap();
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // The existing file is loaded rather than replaced.
+        let reloaded = load_or_create_node_key(path).unwrap();
+        assert_eq!(key.to_bytes(), reloaded.to_bytes());
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn existing_node_key_permissions_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_test_dir("existing-key-mode");
+        let path = dir.join("node.key");
+        fs::write(&path, [0u8; 32]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        harden_node_key_permissions(&path_str(&path));
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // --- security regression helpers -------------------------------------------------------------
+
+    fn temp_test_dir(label: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "podping-gossipwatcher-test-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            label
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn path_str(path: &std::path::Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn signed_notification(key: &SigningKey, seq: Option<u64>) -> GossipNotification {
+        let mut notif = GossipNotification {
+            version: "1.0".to_string(),
+            sender: hex::encode(key.verifying_key().to_bytes()),
+            timestamp: 1_700_000_000,
+            medium: "podcast".to_string(),
+            reason: "feed_update".to_string(),
+            iris: vec!["ipfs://example".to_string()],
+            seq,
+            signature: None,
+        };
+        let sig = key.sign(&notif.canonical_bytes());
+        notif.signature = Some(hex::encode(sig.to_bytes()));
+        notif
+    }
+
+    fn received_event(payload: Vec<u8>, delivered_from: iroh::EndpointId) -> Event {
+        let message = serde_json::from_value(serde_json::json!({
+            "content": bytes::Bytes::from(payload),
+            "scope": iroh_gossip::DeliveryScope::Neighbors,
+            "delivered_from": delivered_from,
+        }))
+        .unwrap();
+        Event::Received(message)
+    }
+
+    struct HealthSnapshot {
+        last_notification: u64,
+        notifications: u64,
+        sources: HashSet<String>,
+        peer_names: HashMap<String, PeerNameEntry>,
+    }
+
+    fn feed_event(
+        event: Event,
+        trusted: HashSet<String>,
+        allow_untrusted: bool,
+        peers_file: &str,
+        trusted_file: &str,
+    ) -> HealthSnapshot {
+        let my_node_id = iroh::SecretKey::from_bytes(&[42u8; 32]).public();
+        let trusted_publishers = Arc::new(RwLock::new(trusted));
+        let last = Arc::new(AtomicU64::new(0));
+        let count = Arc::new(AtomicU64::new(0));
+        let sources = Arc::new(Mutex::new(HashSet::new()));
+        let names = Arc::new(RwLock::new(HashMap::new()));
+        let neighbor_tx = Arc::new(Mutex::new(None));
+        let seqs = Arc::new(Mutex::new(HashMap::new()));
+        let sse: Option<Arc<sse::SseBus>> = None;
+        let db: Option<Arc<Mutex<archive::Archive>>> = None;
+
+        handle_event(
+            event,
+            peers_file,
+            &my_node_id,
+            &trusted_publishers,
+            trusted_file,
+            &last,
+            &db,
+            &neighbor_tx,
+            &names,
+            &sse,
+            &count,
+            &seqs,
+            &sources,
+            allow_untrusted,
+        );
+
+        let sources_snapshot = sources.lock().unwrap().clone();
+        let names_snapshot = names.read().unwrap().clone();
+        HealthSnapshot {
+            last_notification: last.load(Ordering::Relaxed),
+            notifications: count.load(Ordering::Relaxed),
+            sources: sources_snapshot,
+            peer_names: names_snapshot,
+        }
+    }
+
+    fn has_valid_sig(notif: &GossipNotification) -> bool {
+        notif.verify_signature() == Ok(true)
+    }
+
+    // --- #10: ed25519 signatures are mandatory --------------------------------------------------
+
+    #[test]
+    fn trusted_sender_with_valid_signature_is_authorized() {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let notif = signed_notification(&key, None);
+        let trusted = HashSet::from([notif.sender.clone()]);
+        assert!(notification_is_authorized(&notif, &trusted, false).is_ok());
+        assert!(has_valid_sig(&notif));
+    }
+
+    #[test]
+    fn trusted_sender_with_missing_signature_is_rejected() {
+        let key = SigningKey::from_bytes(&[8u8; 32]);
+        let mut notif = signed_notification(&key, None);
+        notif.signature = None;
+        let trusted = HashSet::from([notif.sender.clone()]);
+        assert!(notification_is_authorized(&notif, &trusted, false).is_err());
+        assert!(notification_is_authorized(&notif, &trusted, true).is_err());
+    }
+
+    #[test]
+    fn trusted_sender_with_wrong_signature_is_rejected() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let attacker = SigningKey::from_bytes(&[10u8; 32]);
+        let mut notif = signed_notification(&key, None);
+        let forged_sig = attacker.sign(&notif.canonical_bytes());
+        notif.signature = Some(hex::encode(forged_sig.to_bytes()));
+        let trusted = HashSet::from([notif.sender.clone()]);
+        assert!(notification_is_authorized(&notif, &trusted, false).is_err());
+        assert!(notification_is_authorized(&notif, &trusted, true).is_err());
+    }
+
+    #[test]
+    fn untrusted_sender_with_valid_signature_is_only_accepted_with_allow_untrusted() {
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let notif = signed_notification(&key, None);
+        let trusted = HashSet::from([hex::encode([12u8; 32])]);
+        assert!(notification_is_authorized(&notif, &trusted, false).is_err());
+        assert!(notification_is_authorized(&notif, &trusted, true).is_ok());
+    }
+
+    #[test]
+    fn trust_matching_normalizes_sender_hex_case() {
+        let key = SigningKey::from_bytes(&[28u8; 32]);
+        let lower = signed_notification(&key, None);
+        let mut upper = lower.clone();
+        upper.sender = lower.sender.to_ascii_uppercase();
+        let sig = key.sign(&upper.canonical_bytes());
+        upper.signature = Some(hex::encode(sig.to_bytes()));
+
+        let trusted = HashSet::from([lower.sender.clone()]);
+        assert!(notification_is_authorized(&upper, &trusted, false).is_ok());
+    }
+
+    #[test]
+    fn catchup_payload_requires_signature_and_trust() {
+        let key = SigningKey::from_bytes(&[13u8; 32]);
+        let notif = signed_notification(&key, Some(7));
+        let payload = serde_json::to_vec(&notif).unwrap();
+        let trusted = HashSet::from([notif.sender.clone()]);
+
+        assert!(parse_authorized_notification(&payload, &trusted, false).is_some());
+
+        let mut unsigned = notif.clone();
+        unsigned.signature = None;
+        let unsigned_payload = serde_json::to_vec(&unsigned).unwrap();
+        assert!(parse_authorized_notification(&unsigned_payload, &trusted, false).is_none());
+        assert!(parse_authorized_notification(&unsigned_payload, &trusted, true).is_none());
+
+        let empty = HashSet::new();
+        assert!(parse_authorized_notification(&payload, &empty, false).is_none());
+        assert!(parse_authorized_notification(&payload, &empty, true).is_some());
+    }
+
+    // --- #11: fail-closed trust configuration ---------------------------------------------------
+
+    #[test]
+    fn missing_trust_file_fails_closed_unless_allow_untrusted() {
+        let dir = temp_test_dir("missing-trust");
+        let path = path_str(&dir.join("trusted.txt"));
+
+        assert!(load_trusted_publishers(&path).is_err());
+        assert!(resolve_trusted_publishers(&path, false).is_err());
+        assert!(resolve_trusted_publishers(&path, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unreadable_trust_path_fails_closed_unless_allow_untrusted() {
+        let dir = temp_test_dir("unreadable-trust");
+        let path = path_str(&dir); // a directory cannot be read as a file
+
+        assert!(load_trusted_publishers(&path).is_err());
+        assert!(resolve_trusted_publishers(&path, false).is_err());
+        assert!(resolve_trusted_publishers(&path, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_and_comment_only_trust_files_deny_everything_by_default() {
+        let dir = temp_test_dir("empty-trust");
+        let key = SigningKey::from_bytes(&[14u8; 32]);
+        let notif = signed_notification(&key, None);
+
+        for (name, contents) in [("empty.txt", ""), ("comments.txt", "# comment\n\n  # another\n")] {
+            let path = dir.join(name);
+            fs::write(&path, contents).unwrap();
+            let keys = load_trusted_publishers(&path_str(&path)).unwrap();
+            assert!(keys.is_empty());
+            assert!(notification_is_authorized(&notif, &keys, false).is_err());
+            assert!(notification_is_authorized(&notif, &keys, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn trust_file_normalises_uppercase_and_ignores_comments_and_blanks() {
+        let dir = temp_test_dir("valid-trust");
+        let path = dir.join("trusted.txt");
+        let upper = hex::encode([0xABu8; 32]).to_ascii_uppercase();
+        let lower = hex::encode([0xCDu8; 32]);
+        fs::write(&path, format!("# trusted\n\n{upper}\n  {lower}  \n")).unwrap();
+
+        let keys = load_trusted_publishers(&path_str(&path)).unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&upper.to_ascii_lowercase()));
+        assert!(keys.contains(&lower));
+    }
+
+    #[test]
+    fn truncated_or_non_hex_trust_keys_are_rejected() {
+        let dir = temp_test_dir("bad-trust");
+        for (name, contents) in [
+            ("short.txt", "abcd\n".to_string()),
+            ("nonhex.txt", format!("{}x\n", "a".repeat(63))),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, contents).unwrap();
+            assert!(load_trusted_publishers(&path_str(&path)).is_err(), "{name} should fail");
+        }
+    }
+
+    #[test]
+    fn atomic_trust_rewrite_sorts_and_leaves_no_temp_file() {
+        let dir = temp_test_dir("atomic-trust");
+        let path = dir.join("trusted.txt");
+        fs::write(&path, "# old contents are replaced\n").unwrap();
+        let peers = HashSet::from([
+            "bb".repeat(32),
+            "aa".repeat(32),
+            "cc".repeat(32),
+        ]);
+
+        save_trusted_publishers(&path_str(&path), &peers).unwrap();
+
+        let contents = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            contents,
+            format!("{}\n{}\n{}\n", "aa".repeat(32), "bb".repeat(32), "cc".repeat(32))
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn atomic_trust_rewrite_failure_preserves_existing_target() {
+        let dir = temp_test_dir("atomic-failure");
+        let target = dir.join("trusted-dir");
+        fs::create_dir_all(&target).unwrap();
+
+        let result = save_trusted_publishers(&path_str(&target), &HashSet::from(["aa".repeat(32)]));
+        assert!(result.is_err());
+        assert!(target.is_dir());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+    }
+
+    // --- #13: remote display strings are sanitised ----------------------------------------------
+
+    #[test]
+    fn sanitizer_escapes_ansi_and_newlines() {
+        let out = sanitize_remote_display("evil\x1b[31m\nPODPING: forged\r");
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\n'));
+        assert!(!out.contains('\r'));
+        assert!(out.contains("\\u{1b}"));
+        assert!(out.contains("\\n"));
+    }
+
+    #[test]
+    fn sanitizer_caps_long_remote_strings() {
+        let out = sanitize_remote_display(&"A".repeat(REMOTE_DISPLAY_MAX_CHARS * 4));
+        assert_eq!(out.chars().count(), REMOTE_DISPLAY_MAX_CHARS);
+    }
+
+    #[test]
+    fn sender_prefix_is_char_safe_for_non_ascii_input() {
+        let out = sender_prefix("éééééééééé");
+        assert_eq!(out.chars().count(), 8);
+        assert!(!out.contains("\\u"));
+    }
+
+    #[test]
+    fn friendly_name_with_control_characters_is_escaped() {
+        let out = sanitize_friendly_name("node\x1b[2J\nname");
+        assert!(!out.contains('\x1b'));
+        assert!(!out.contains('\n'));
+        assert!(out.contains("\\u{1b}"));
+        assert!(out.contains("\\n"));
+    }
+
+    // --- #14: unauthenticated announce node IDs ------------------------------------------------
+
+    #[test]
+    fn announce_node_id_must_match_the_delivering_peer() {
+        let delivered = iroh::SecretKey::from_bytes(&[15u8; 32]).public();
+        let spoofed = iroh::SecretKey::from_bytes(&[16u8; 32]).public();
+
+        assert_eq!(
+            validated_announce_node_id(&delivered.to_string(), &delivered),
+            Some(delivered)
+        );
+        assert_eq!(validated_announce_node_id(&spoofed.to_string(), &delivered), None);
+        assert_eq!(validated_announce_node_id("not-a-node-id", &delivered), None);
+    }
+
+    #[test]
+    fn spoofed_peer_announce_is_not_persisted_or_added_to_peer_names() {
+        let dir = temp_test_dir("spoofed-announce");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let delivered = iroh::SecretKey::from_bytes(&[17u8; 32]).public();
+        let spoofed = iroh::SecretKey::from_bytes(&[18u8; 32]).public();
+        let payload = serde_json::json!({
+            "type": "peer_announce",
+            "node_id": spoofed.to_string(),
+            "version": "0.15.1",
+            "timestamp": 1,
+            "friendly_name": "evil\x1b[31m\nname"
+        });
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&payload).unwrap(), delivered),
+            HashSet::new(),
+            true,
+            &peers_file,
+            &trusted_file,
+        );
+
+        assert!(!Path::new(&peers_file).exists(), "announce must not write known peers");
+        assert!(snapshot.peer_names.is_empty(), "spoofed node ID entered peer_names");
+        assert_eq!(snapshot.notifications, 0);
+        assert_eq!(snapshot.last_notification, 0);
+    }
+
+    #[test]
+    fn direct_peer_announce_name_is_sanitized_and_kept_under_validated_id() {
+        let dir = temp_test_dir("direct-announce");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let delivered = iroh::SecretKey::from_bytes(&[19u8; 32]).public();
+        let payload = serde_json::json!({
+            "type": "peer_announce",
+            "node_id": delivered.to_string(),
+            "version": "0.15.1",
+            "timestamp": 1,
+            "friendly_name": "good\x1b[31m\nname"
+        });
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&payload).unwrap(), delivered),
+            HashSet::new(),
+            true,
+            &peers_file,
+            &trusted_file,
+        );
+
+        let entry = snapshot.peer_names.get(&delivered.to_string()).expect("direct announce should be named");
+        assert!(!entry.name.contains('\x1b'));
+        assert!(!entry.name.contains('\n'));
+    }
+
+    // --- #16: health counters only move for accepted notifications ------------------------------
+
+    #[test]
+    fn accepted_notification_updates_health_counters_and_source() {
+        let dir = temp_test_dir("accepted-health");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let signing = SigningKey::from_bytes(&[20u8; 32]);
+        let notif = signed_notification(&signing, Some(1));
+        let deliverer = iroh::SecretKey::from_bytes(&[21u8; 32]).public();
+        let trusted = HashSet::from([notif.sender.clone()]);
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&notif).unwrap(), deliverer),
+            trusted,
+            false,
+            &peers_file,
+            &trusted_file,
+        );
+
+        assert_eq!(snapshot.notifications, 1);
+        assert!(snapshot.last_notification > 0);
+        assert_eq!(snapshot.sources, HashSet::from([deliverer.to_string()]));
+    }
+
+    #[test]
+    fn forged_notification_does_not_move_health_counters() {
+        let dir = temp_test_dir("forged-health");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let trusted_key = SigningKey::from_bytes(&[22u8; 32]);
+        let attacker = SigningKey::from_bytes(&[23u8; 32]);
+        let mut forged = signed_notification(&trusted_key, Some(1));
+        let forged_sig = attacker.sign(&forged.canonical_bytes());
+        forged.signature = Some(hex::encode(forged_sig.to_bytes()));
+        let deliverer = iroh::SecretKey::from_bytes(&[24u8; 32]).public();
+        let trusted = HashSet::from([forged.sender.clone()]);
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&forged).unwrap(), deliverer),
+            trusted,
+            false,
+            &peers_file,
+            &trusted_file,
+        );
+
+        assert_eq!(snapshot.notifications, 0);
+        assert_eq!(snapshot.last_notification, 0);
+        assert!(snapshot.sources.is_empty());
+    }
+
+    #[test]
+    fn unsigned_trusted_notification_does_not_move_health_counters() {
+        let dir = temp_test_dir("unsigned-health");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let signing = SigningKey::from_bytes(&[25u8; 32]);
+        let mut unsigned = signed_notification(&signing, Some(1));
+        unsigned.signature = None;
+        let deliverer = iroh::SecretKey::from_bytes(&[26u8; 32]).public();
+        let trusted = HashSet::from([unsigned.sender.clone()]);
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&unsigned).unwrap(), deliverer),
+            trusted,
+            false,
+            &peers_file,
+            &trusted_file,
+        );
+
+        assert_eq!(snapshot.notifications, 0);
+        assert_eq!(snapshot.last_notification, 0);
+        assert!(snapshot.sources.is_empty());
+    }
+
+    #[test]
+    fn peer_announce_does_not_update_notification_counters_or_sources() {
+        let dir = temp_test_dir("announce-health");
+        let peers_file = path_str(&dir.join("known_peers.txt"));
+        let trusted_file = path_str(&dir.join("trusted.txt"));
+        let delivered = iroh::SecretKey::from_bytes(&[27u8; 32]).public();
+        let payload = serde_json::json!({
+            "type": "peer_announce",
+            "node_id": delivered.to_string(),
+            "version": "0.15.1",
+            "timestamp": 1
+        });
+
+        let snapshot = feed_event(
+            received_event(serde_json::to_vec(&payload).unwrap(), delivered),
+            HashSet::new(),
+            true,
+            &peers_file,
+            &trusted_file,
+        );
+
+        assert_eq!(snapshot.notifications, 0);
+        assert_eq!(snapshot.last_notification, 0);
+        assert!(snapshot.sources.is_empty());
+    }
+
+    #[test]
+    fn archive_payload_length_accepts_only_live_gossip_sizes() {
+        assert!(!archive_sync_payload_len_ok(0));
+        assert!(archive_sync_payload_len_ok(1));
+        assert!(archive_sync_payload_len_ok(MAX_GOSSIP_MESSAGE_BYTES));
+        assert!(!archive_sync_payload_len_ok(MAX_GOSSIP_MESSAGE_BYTES + 1));
+        assert!(!archive_sync_payload_len_ok(10_000_000));
+    }
+
+    #[test]
+    fn catchup_cursor_rewinds_overlap_for_clock_skew() {
+        assert_eq!(
+            catchup_since_from_latest(Some(10_000), 20_000),
+            10_000 - CATCHUP_CURSOR_OVERLAP_SECS
+        );
+        assert_eq!(
+            catchup_since_from_latest(Some(100), 20_000),
+            0,
+            "a cursor inside the overlap must not underflow"
+        );
+        assert_eq!(
+            catchup_since_from_latest(None, 100_000),
+            100_000 - 86_400
+        );
+    }
+
+
 }
